@@ -99,6 +99,8 @@ const icons = {
   collectors: "M2 12h3m14 0h3M5 12V6h14v12H5v-6m3-3 3-3-3-3m8 12-3 3 3 3",
   turns: "M3 5h7v9h10M3 10h3v9h14m-3-7 3 2-3 2",
   warehouse: "M12 5v14m-7-9h14M5 10V6H2m3 4v8H2m17-8V6h3m-3 4v8h3",
+  aspect: "M4 4h16v16H4zM8 9h8v3H8v3h8",
+  frames: "M3 6h11v12H3zM14 9h7v9h-7",
 };
 function syncLegend() {
   for (const b of get("legend").children) b.setAttribute("aria-pressed", String(group === b.dataset.group));
@@ -127,6 +129,8 @@ function show(next, animate) {
   get("diagram-desc").textContent = frame.note;
   get("model-count").textContent = frame.nodes.length + " 节点 · " + frame.edges.length + " 连线";
   for (const k of ["crossings", "overlaps", "obstructions", "bends"]) get(k).textContent = frame.quality[k];
+  const { width, height } = frame.quality;
+  get("ratio").textContent = height > 0 ? (width / height).toFixed(2) : "—";
   [...get("timeline").children].forEach((b, i) => {
     if (i === index) b.setAttribute("aria-current", "step"); else b.removeAttribute("aria-current");
     b.classList.toggle("done", i < index);
