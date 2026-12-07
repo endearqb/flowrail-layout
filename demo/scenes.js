@@ -1,0 +1,136 @@
+import { arrangeFlowGraph, drawFlowGraph, labelSize, nodeSize, routingQuality } from "../index.js";
+
+const emptySizes = () => ({ nodes: new Map(), labels: new Map() });
+const kinds = { input: "进水", output: "出水", asm1: "生化池", tank: "构筑物" };
+
+function node(id, label, x, y, type = "tank", detail = kinds[type]) {
+  return { id, type, position: { x, y }, data: { label, detail } };
+}
+function pipe(source, target, flow, group = "main", from, to) {
+  return { id: source + "-" + target, source, target, sourceHandle: from, targetHandle: to,
+    data: { flow_rate: flow, group } };
+}
+const auto = side => side + "-aw-auto-1-1";
+
+// Each step is a complete model state. The public API computes its cards, routes,
+// label positions and counts. Only the transition between two drawings is animated.
+function frame(graph, title, note, { viewport, sizes = emptySizes(), focus = [] } = {}) {
+  const drawing = viewport ? arrangeFlowGraph(graph, { viewport, sizes }) : drawFlowGraph(graph, { sizes });
+  const model = drawing.graph ?? graph;
+  const nodes = model.nodes.map(n => {
+    const size = sizes.nodes.get(n.id) ?? nodeSize(n);
+    const space = drawing.layout.portsByNode.get(n.id);
+    return { id: n.id, label: n.data.label, kind: n.type, detail: n.data.detail,
+      ...(drawing.layout.positions.get(n.id) ?? n.position),
+      width: Math.max(size.width, space?.width ?? 0), height: Math.max(size.height, space?.height ?? 0) };
+  });
+  const byId = new Map(model.edges.map(e => [e.id, e]));
+  const edges = Array.from(drawing.hydraulic, ([id, route]) => {
+    const e = byId.get(id);
+    return { id, source: e.source, target: e.target, group: e.data.group,
+      flow: e.data.flow_rate, labelSize: sizes.labels.get(id) ?? labelSize(e), ...route };
+  });
+  return { title, note, nodes, edges, quality: routingQuality(model, drawing.layout, sizes), focus, model };
+}
+
+function fiveTanks() {
+  const nodes = [node("feed", "原水", 0, -166, "input")];
+  for (let i = 1; i <= 5; i++) nodes.push(node("R" + i, "R" + i, (i - 1) * 250, 0, "asm1"));
+  nodes.push(node("clarifier", "二沉池", 1250, 0, "tank", "沉淀分离"), node("L10", "L10", 1250, 152, "tank", "污泥分流"),
+    node("waste", "排泥", 1250, 312, "output"));
+  const link = (a, b, flow, s, t, group) => pipe(a, b, flow, group, auto(s), auto(t));
+  const edges = [link("feed", "R1", 60, "bottom", "top")];
+  for (let i = 1; i < 5; i++) edges.push(link("R" + i, "R" + (i + 1), 110, "right", "left"));
+  edges.push(link("R5", "clarifier", 80, "right", "left"), link("clarifier", "L10", 22, "bottom", "top"),
+    link("L10", "waste", 2, "bottom", "top"), link("R5", "R1", 30, "left", "left", "inner"),
+    link("L10", "R1", 20, "right", "right", "sludge"));
+  const graph = { nodes, edges, ui_state: { layout_hints: { feed: null, R1: null } } };
+  const original = frame(graph, "沿主水线读图", "原水依次流经 R1 至 R5。混合液和污泥都要从下游返回 R1，原有接线在池列间交叉。");
+  const final = frame(graph, "污泥从池列下方返回", "L10 从左侧引出污泥，接入 R1 的底部。五座池仍在一行，排泥口继续向下。", {
+    viewport: { width: 1320, height: 740 }, focus: ["L10-R1"],
+  });
+  const inner = structuredClone(graph);
+  const saved = final.model.edges.find(e => e.id === "R5-R1");
+  const revised = inner.edges.find(e => e.id === saved.id);
+  revised.sourceHandle = saved.sourceHandle;
+  revised.targetHandle = saved.targetHandle;
+  return [original, frame(inner, "混合液移到上方回流", "先采用 R5 内回流的新端口。混合液从上方回到 R1，与原水分用两个顶部入口。",
+    { focus: ["R5-R1"] }), final];
+}
+
+function multipleReturns() {
+  const nodes = [node("inlet", "配水井", 0, 126, "input"), node("effluent", "出水渠", 1060, 126, "output")];
+  const forward = [], inner = [], sludge = [];
+  for (const [i, train] of ["A", "B"].entries()) {
+    const anoxic = train + "1", aerobic = train + "2", settler = train + "3";
+    nodes.push(node(anoxic, train + " 缺氧池", 260, i * 270, "asm1"),
+      node(aerobic, train + " 好氧池", 520, (1 - i) * 270, "asm1"),
+      node(settler, train + " 二沉池", 800, i * 270, "tank", "沉淀分离"));
+    forward.push(pipe("inlet", anoxic, 50), pipe(anoxic, aerobic, 100),
+      pipe(aerobic, settler, 65), pipe(settler, "effluent", 50));
+    inner.push(pipe(aerobic, anoxic, 35, "inner"));
+    sludge.push(pipe(settler, "pump", 15, "sludge"), pipe("pump", anoxic, 15, "sludge"));
+  }
+  const viewport = { width: 1400, height: 760 };
+  const input = { nodes, edges: forward, ui_state: { layout_hints: { A1: null, B1: null } } };
+  const ordered = frame(input, "按去向对齐两组池", "固定两个缺氧池，调整好氧池的上下顺序，使 A、B 两条水线各自串起缺氧池、好氧池和二沉池，再汇入出水渠。", { viewport });
+  const twoLoops = { ...ordered.model, edges: [...ordered.model.edges, ...inner] };
+  const innerStep = frame(twoLoops, "分别接回两路混合液", "A、B 好氧池各向同组缺氧池回流。两个闭环共享进出水设施，各自保留独立的回流端口。",
+    { focus: inner.map(e => e.id) });
+  const full = { ...twoLoops, nodes: [...twoLoops.nodes, node("pump", "回流泵房", 540, 370, "tank", "污泥汇流与分配")],
+    edges: [...twoLoops.edges, ...sludge] };
+  return [frame(input, "两条并行水线交错接入", "配水井供给 A、B 两组池。初始摆位中两座好氧池上下交错，沿线可见两次换向。"), ordered,
+    innerStep, frame(full, "两股污泥先汇流再分配", "两座二沉池共用一座回流泵房，再由两根返送管分别接回 A、B 缺氧池。点选「污泥回流」追踪这四根管道。",
+      { focus: sludge.map(e => e.id) }),
+    frame(full, "四条回流路径一起整理", "保留两座缺氧池的锚点，重新比较主链、端口与外侧通道。仍有交叉的位置用断口标出，管道在这里各自通过。",
+      { viewport, focus: sludge.map(e => e.id) })];
+}
+
+function adjacentPipes() {
+  const source = node("split", "滤前配水井", 0, 0, "input", "四路配水");
+  const works = ["一", "二", "三", "四"].map((s, i) => node("F" + (i + 1), s + "号滤池", 640, 160 + i * 108, "tank", "并联过滤"));
+  const sink = node("clearwell", "清水池", 1110, 290, "output", "四路集水");
+  const sizes = emptySizes();
+  sizes.nodes.set(source.id, { width: 128, height: 140 });
+  sizes.nodes.set(sink.id, { width: 128, height: 140 });
+  const feed = works.map((n, i) => pipe(source.id, n.id, 40 - i * 5, "feed", "right-F" + (i + 1), "left-in"));
+  const drain = works.map((n, i) => pipe(n.id, sink.id, 40 - i * 5, "drain", "right-out", "left-F" + (i + 1)));
+  const full = { nodes: [source, ...works, sink], edges: [...feed, ...drain] };
+  const equipment = [node("wash", "反洗泵房", 146, 460, "tank", "固定设备"),
+    node("blower", "鼓风机房", 382, 150, "tank", "固定设备"),
+    node("store", "加药间", 945, 285, "tank", "固定设备")];
+  const blocked = n => ({ ...full, nodes: [...full.nodes, ...equipment.slice(0, n)] });
+  return [frame({ nodes: [source, ...works.slice(0, 2)], edges: feed.slice(0, 2) },
+    "从同侧两个端口起步", "两条管线从配水井右侧出发，分别转入一号、二号滤池的左侧入口。", { sizes }),
+  frame(full, "四路分流，再从同侧汇入", "补齐四条滤池支路和清水池。左侧比较相邻管道的转弯顺序，右侧为汇流管分配接近距离。", { sizes }),
+  frame(blocked(1), "配水侧让开反洗泵房", "将反洗泵房放入原有配水通道，比较同一组固定端口在障碍出现前后的折点。", { sizes, focus: feed.map(e => e.id) }),
+  frame(blocked(3), "在三处设备之间选通道", "再加入鼓风机房与加药间。两侧管道分别试排可用通道，八根管道仍连接原来的滤池和端口。", { sizes, focus: ["split-F1", "F1-clearwell", "F2-clearwell"] })];
+}
+
+function warehouse() {
+  const nodes = [node("hub", "中心仓", 260, 500, "input", "配送中心")], edges = [];
+  for (const [i, id] of ["A", "B", "C", "D"].entries()) {
+    nodes.push(node(id, id + " 区仓", 570, i * 320, "tank", "区域仓"));
+    edges.push(pipe("hub", id, 60, "regional"));
+    for (let j = 1; j <= 6; j++) {
+      const shop = id + j;
+      nodes.push(node(shop, shop + " 店", 930, i * 320 + (j - 1) * 70, "output", "门店"));
+      edges.push(pipe(id, shop, 10, "delivery"));
+    }
+  }
+  const graph = { nodes, edges };
+  const wide = frame(graph, "宽画布试排中心四区", "用 1600 × 450 的视口整理。四个区域仓分布到中心仓两侧，每组门店分为两列。",
+    { viewport: { width: 1600, height: 450 } });
+  return [frame(graph, "从单列门店开始", "中心仓向四个区域仓供货，每仓连接六家门店。初始坐标把全部门店放在同一列。"),
+    wide, frame(wide.model, "窄画布重新整理", "用 439 × 600 的视口再次整理。四个仓组向同一侧展开，第二列门店错开半行。",
+      { viewport: { width: 439, height: 600 } })];
+}
+
+export const scenes = [
+  { id: "returns", name: "五池双回流", build: fiveTanks, unit: "m³/h",
+    groups: { main: "主水线与排泥", inner: "混合液内回流", sludge: "污泥回流" } },
+  { id: "collectors", name: "多支路回流", build: multipleReturns, unit: "m³/h",
+    groups: { main: "主水线", inner: "混合液内回流", sludge: "污泥回流" } },
+  { id: "turns", name: "相邻管线避让", build: adjacentPipes, unit: "m³/h", groups: { feed: "配水管", drain: "集水管" } },
+  { id: "warehouse", name: "仓储宽窄布局", build: warehouse, unit: "件/h", groups: { regional: "中心仓配送", delivery: "区域仓配送" } },
+];

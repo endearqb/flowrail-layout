@@ -2,13 +2,26 @@
 
 FlowRail 是一个零依赖的工艺流程图布局库。它按水流方向排列设备，为分流、汇流和回流选择端口与正交路径，输出节点坐标、连线折点和交叉断口。运行时只用原生 JavaScript ESM。[算法入口](./index.js)
 
+## [打开交互演示](https://endearqb.github.io/flowrail-layout/)
+
+从「场景」切换示例，逐步查看或连续播放。点选管线分组或节点可以追踪相连的路径，「计数」显示当前画面的交叉、共线重叠、遮挡和折点。画布支持缩放、平移和适配全图，配色跟随系统明暗主题。
+
+| 场景 | 可以观察的变化 |
+| --- | --- |
+| [五池双回流](https://endearqb.github.io/flowrail-layout/#returns) | 混合液从上方返回，污泥从下方返回，主池列保持对齐。 |
+| [多支路回流](https://endearqb.github.io/flowrail-layout/#collectors) | 市政污水处理的两条并行主链各有混合液回流，两座二沉池还共用一座回流泵房。 |
+| [相邻管线避让](https://endearqb.github.io/flowrail-layout/#turns) | 四组并联滤池的配水管与集水管在三处固定设备之间重新选择通道。 |
+| [仓储宽窄布局](https://endearqb.github.io/flowrail-layout/#warehouse) | 对四个仓组、24 家门店分别按宽窄视口整理，比较中心四区和单向双列。 |
+
+页面加载合成示例，直接调用本仓库的布局和布线入口。每一步的节点、路径及计数都在浏览器内生成，动画在两次计算结果之间插值。可在仓库根目录运行 `python3 -m http.server 8000` 后打开[本地演示](http://localhost:8000/)。
+
 ## 运行与接入
 
 在本目录用 Node.js ≥24.9 运行。示例输出各节点坐标、水力线的端口和折点，以及一条反向传质线的几何。
 
 ```sh
 node example.mjs
-node --test layout.test.mjs
+npm test
 ```
 
 | 入口 | 用途 |

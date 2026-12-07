@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#232324">
+  <meta name="description" content="逐步播放 FlowRail 的节点布局与正交布线，查看双回流、并联处理、设备避让和仓储配送。">
+  <title>FlowRail · 流程图自动布局</title>
+  <link rel="icon" href="./demo/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./demo/style.css">
+</head>
+<body>
+  <main class="workspace">
+    <header class="topbar">
+      <div class="palette">
+        <div class="glass capsule">
+          <button id="scene-toggle" type="button" aria-expanded="false" aria-controls="scene-panel">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 9-4 9 4-9 4-9-4Zm0 5 9 4 9-4m-18 5 9 4 9-4"/></svg>场景
+          </button>
+          <span class="divider"></span>
+          <button id="count-toggle" type="button" aria-expanded="true" aria-controls="stats" aria-label="布局计数">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M6 15v-4m6 4V5m6 10V8"/></svg><span>计数</span>
+          </button>
+        </div>
+        <section id="scene-panel" class="glass popup" aria-labelledby="scene-toggle" hidden>
+          <div id="scenes"></div>
+        </section>
+      </div>
+      <div class="glass capsule project">
+        <img src="./demo/mark.svg" width="20" height="20" alt="">
+        <h1>FlowRail<span class="sr-only"> 流程图自动布局演示</span></h1>
+        <span class="divider"></span>
+        <span id="scene-name">五池双回流</span>
+        <span id="model-count"></span>
+      </div>
+      <nav class="glass capsule nav" aria-label="项目导航">
+        <span aria-current="page">画布</span>
+        <a href="https://github.com/endearqb/flowrail-layout#readme">文档</a>
+        <span class="divider"></span>
+        <a href="https://github.com/endearqb/flowrail-layout">GitHub<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg></a>
+      </nav>
+    </header>
+
+    <div class="overlays">
+      <div class="glass capsule legend" role="group" aria-label="选取要高亮的管线">
+        <span class="caption">高亮</span><span class="divider"></span><div id="legend"></div>
+      </div>
+      <dl id="stats" class="glass capsule stats" aria-label="当前布局计数">
+        <div><dt>交叉</dt><dd id="crossings">—</dd></div>
+        <div><dt>重叠</dt><dd id="overlaps">—</dd></div>
+        <div><dt>遮挡</dt><dd id="obstructions">—</dd></div>
+        <div><dt>折点</dt><dd id="bends">—</dd></div>
+      </dl>
+    </div>
+
+    <div class="viewport" id="viewport" tabindex="0" aria-label="流程图画布，放大后可拖动或用方向键平移">
+      <svg id="diagram" xmlns="http://www.w3.org/2000/svg" role="group" aria-labelledby="diagram-title diagram-desc">
+        <title id="diagram-title">流程图</title><desc id="diagram-desc"></desc><g id="drawing"></g>
+      </svg>
+    </div>
+    <div class="zoom" role="group" aria-label="画布缩放">
+      <button id="zoom-in" type="button" aria-label="放大" title="放大"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M8 3v10"/></svg></button>
+      <button id="zoom-out" type="button" aria-label="缩小" title="缩小"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
+      <button id="fit" type="button" aria-label="适配全图" title="适配全图"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6V2h4m4 0h4v4m0 4v4h-4m-4 0H2v-4"/></svg></button>
+    </div>
+    <button id="overview" class="overview" type="button" aria-label="查看全图" title="查看全图" hidden>
+      <svg id="mini" aria-hidden="true"><use href="#drawing"></use><rect id="mini-window"></rect></svg><span>全图</span>
+    </button>
+    <section class="glass playhead" aria-label="分步演示">
+      <div class="narration" aria-live="polite" aria-atomic="true">
+        <div class="step-line"><span id="step-count"></span><h2 id="step-title"></h2></div>
+        <p id="step-note"></p>
+      </div>
+      <div class="transport">
+        <div class="player">
+          <button id="previous" type="button" aria-label="上一步" title="上一步"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 5-5 5 5 5"/></svg></button>
+          <button id="play" type="button"><span id="play-symbol" aria-hidden="true"></span><span id="play-label">播放</span></button>
+          <button id="next" type="button" aria-label="下一步" title="下一步"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg></button>
+        </div>
+        <div id="timeline" role="group" aria-label="选择步骤"></div>
+      </div>
+    </section>
+    <p id="error" class="notice" role="alert" hidden></p>
+    <noscript class="notice">此演示需启用 JavaScript。<a href="https://github.com/endearqb/flowrail-layout#readme">阅读算法文档</a></noscript>
+  </main>
+  <script type="module" src="./demo/app.js"></script>
+</body>
+</html>
