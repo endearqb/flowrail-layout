@@ -233,6 +233,62 @@ export function foldLayouts(graph, sizes, { maxBands = 8 } = {}) {
   return result;
 }
 
+// Map coordinates along one axis so that only the free space between the
+// cards grows by `factor`. Cards whose spans overlap form one rigid block, so
+// a column stays a column, a straight pipe stays straight and no gap shrinks.
+function stretchAxis(entries, axis, factor) {
+  const length = extent(axis);
+  const spans = entries.map(([, p, size]) => [p[axis], p[axis] + size[length]]).sort((a, b) => a[0] - b[0]);
+  const blocks = [];
+  for (const [lo, hi] of spans) {
+    if (blocks.length && lo <= blocks.at(-1)[1]) blocks.at(-1)[1] = Math.max(blocks.at(-1)[1], hi);
+    else blocks.push([lo, hi]);
+  }
+  // Free space before each block start, so a card moves by (factor - 1) × that.
+  const before = new Map();
+  let free = 0;
+  for (const [i, [lo]] of blocks.entries()) {
+    if (i) free += lo - blocks[i - 1][1];
+    before.set(lo, free);
+  }
+  const startOf = v => { let lo = 0, hi = blocks.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (blocks[mid][0] <= v) lo = mid; else hi = mid - 1; }
+    return blocks[lo][0]; };
+  return { free, move: v => v + (factor - 1) * before.get(startOf(v)) };
+}
+
+/**
+ * Spacing variants of the given candidates. Each one widens the free space
+ * along a single axis until the card box enters a preferred frame it does not
+ * reach yet: halfway between that frame's band edge and the frame itself, so
+ * the drawing stays as compact as the frame allows. The gaps grow at most to
+ * `maxFactor` times their size; a capped variant still moves closer.
+ */
+export function stretchLayouts(graph, sizes, candidates, aspects, { maxFactor = 3 } = {}) {
+  const frames = normalizeAspects(aspects), result = [];
+  const size = id => sizes.nodes.get(id) ?? nodeSize(graph.nodes.find(n => n.id === id));
+  for (const candidate of candidates) {
+    const { width, height } = boundsOf(graph, sizes, candidate.positions);
+    const current = aspectRank(width, height, frames);
+    const entries = [...candidate.positions].map(([id, p]) => [id, p, size(id)]);
+    const seen = new Set();
+    for (const [tier, frame] of frames.entries()) {
+      if (tier >= current.tier) break;
+      const ratio = width / height, axis = ratio < frame ? "x" : "y";
+      const goal = frame * Math.exp((ratio < frame ? -1 : 1) * TOLERANCE / 2);
+      const { free, move } = stretchAxis(entries, axis, 1);
+      if (free <= 0) continue;
+      const factor = Math.min(maxFactor, 1 + (axis === "x" ? goal * height - width : width / goal - height) / free);
+      if (factor <= 1.001 || seen.has(axis + factor.toFixed(3))) continue;
+      seen.add(axis + factor.toFixed(3));
+      const stretch = stretchAxis(entries, axis, factor);
+      const positions = new Map(entries.map(([id, p]) => [id, { ...p, [axis]: Math.round(stretch.move(p[axis])) }]));
+      result.push({ ...candidate, positions, stretch: { axis, factor, frame } });
+    }
+  }
+  return result;
+}
+
 /** Bounding box of top-left positions with card sizes. */
 export function boundsOf(graph, sizes, positions) {
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;

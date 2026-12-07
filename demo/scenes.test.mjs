@@ -81,6 +81,7 @@ test("方形画框场景：串联链与双线都折入优先画框且无冲突",
   }
   assert.ok(ratio(chosen) >= 16 / 9 / 1.155 && ratio(chosen) <= 16 / 9 * 1.155, "16:9 得到 " + ratio(chosen));
   assert.equal(chosen.quality.crossings, 0);
+  assert.ok(Math.abs(Math.log(ratio(square))) < Math.log(4 / 3) / 2, "1:1 得到 " + ratio(square));
   const main = connection(square, "S4-S5");
   assert.equal(main.points.length, 2);
 });

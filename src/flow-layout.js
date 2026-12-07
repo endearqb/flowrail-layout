@@ -3,7 +3,7 @@ import { routingQuality } from "./flow-routing.js";
 import { placeRanks, rankBranches, rankProcess, stageSpread } from "./flow-layers.js";
 import { distributionPlans, foldDistribution } from "./flow-compact.js";
 import { orderBranches, processComponents, recycleSides, returnTrains } from "./flow-order.js";
-import { aspectRank, boundsOf, DEFAULT_ASPECTS, foldLayouts, normalizeAspects } from "./flow-aspect.js";
+import { aspectRank, boundsOf, DEFAULT_ASPECTS, foldLayouts, normalizeAspects, stretchLayouts } from "./flow-aspect.js";
 import { anyBetter, anyWorse, compareBy, conflictOrder, larger, smaller } from "./flow-score.js";
 export { autoPortOffset, connectedPorts, labelSize, nodeSize, portInset } from "./flow-ports.js";
 
@@ -536,23 +536,33 @@ function finishProposal({ graph, base, returnPorts, scope }, selected) {
 
 // An explicit arrangement prefers the frames in `aspects`, in order. Fold the
 // selected drawing into serpentine bands and/or transpose it, then route every
-// candidate. Conflicts still decide first: a fold may not add obstructions,
-// crossings or shared runs. Among equally clean drawings the nearer preferred
-// frame wins, then fewer bends, then the drawing already selected.
+// candidate, together with spacing variants that widen the gaps toward a
+// frame. Conflicts still decide first: no candidate may add obstructions,
+// crossings or shared runs. Among equally clean drawings the more preferred
+// frame wins; inside it fewer bends, then the nearer ratio; outside every
+// frame the nearer ratio, then fewer bends; then the drawing already selected.
 function aspectPatch(graph, selected, aspects, sizes) {
   const base = copyGeometry(graph);
   applyFlowLayout(base, selected);
   const locked = base.nodes.filter(n => base.ui_state?.layout_hints?.[n.id] === null);
   const score = scorer(sizes, q => ({ ...q, ...aspectRank(q.width, q.height, aspects) }));
-  const compare = compareBy("obstructions", "crossings", "overlaps", "tier", smaller("distance", 0.02), "bends");
+  // Inside a preferred frame a tidier drawing wins before an exact ratio.
+  // Outside every frame, getting closer to one matters first.
+  const closer = smaller("distance", 0.02);
+  const within = (q, b) => q.tier < aspects.length ? q.bends - b.bends || closer(q, b) : closer(q, b) || q.bends - b.bends;
+  const compare = compareBy("obstructions", "crossings", "overlaps", "tier", within);
   let best = base, quality = score(base);
-  // Route only the folds whose card box is closest to a preferred frame.
-  const candidates = foldLayouts(base, sizes).map(c => {
+  // Every fold, the selected drawing itself, and their spacing variants
+  // toward frames they miss. The selected drawing keeps its own ports.
+  const folds = foldLayouts(base, sizes);
+  const current = { positions: new Map(base.nodes.map(n => [n.id, n.position])), turns: new Map(), keep: true };
+  // Route only the candidates whose card box is closest to a preferred frame.
+  const candidates = [...folds, ...stretchLayouts(base, sizes, [current, ...folds], aspects)].map(c => {
     const { width, height } = boundsOf(base, sizes, c.positions);
     return { ...c, rank: aspectRank(width, height, aspects) };
   }).filter(c => c.rank.tier <= quality.tier)
-    .sort((a, b) => a.rank.tier - b.rank.tier || a.rank.distance - b.rank.distance).slice(0, 8);
-  for (const { positions, turns } of candidates) {
+    .sort((a, b) => a.rank.tier - b.rank.tier || a.rank.distance - b.rank.distance).slice(0, 10);
+  for (const { positions, turns, keep } of candidates) {
     // Manually fixed cards stay put: translate the fold onto them, or skip it.
     const shifts = locked.map(n => ({ x: n.position.x - positions.get(n.id).x, y: n.position.y - positions.get(n.id).y }));
     if (shifts.some(d => Math.abs(d.x - shifts[0].x) > 0.5 || Math.abs(d.y - shifts[0].y) > 0.5)) continue;
@@ -565,7 +575,7 @@ function aspectPatch(graph, selected, aspects, sizes) {
     // Let the ports follow the new geometry, as on a freshly drawn canvas.
     // Pipes turning between nested bands leave and enter on the band's end face.
     for (const e of copy.edges) {
-      if (e.data?.kind === "transfer") continue;
+      if (keep || e.data?.kind === "transfer") continue;
       const face = turns.get(e.id);
       if (automatic(e.sourceHandle)) e.sourceHandle = face && face + "-aw-auto-1-1";
       if (automatic(e.targetHandle)) e.targetHandle = face && face + "-aw-auto-1-1";

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { arrangeFlowAlternatives, arrangeFlowGraph, aspectLabel, aspectRank, DEFAULT_ASPECTS, drawFlowGraph, flowLayout, normalizeAspects, parseAspect, routingQuality } from "./index.js";
+import { stretchLayouts } from "./src/flow-aspect.js";
 
 const node = (id, x, y) => ({ id, type: "tank", position: { x, y }, data: { label: id } });
 const pipe = (id, source, target, from, to, flow_rate = 10) => ({
@@ -200,4 +201,45 @@ test("备选方案按请求顺序每个画框一项，与单独按该画框整�
   // Entries that are not marked as duplicates are all different drawings.
   const firsts = alternatives.filter(a => a.sameAs < 0).map(a => JSON.stringify(a.patch ?? null));
   assert.equal(new Set(firsts).size, firsts.length);
+});
+
+test("拉开间距只放大卡片之间的空白：同列仍对齐，顺序与卡片尺寸不变，间距不缩小", () => {
+  const graph = chain(6);
+  graph.nodes[2].position.y = 300; // a second row, so the drawing has free space on both axes
+  const sizes = { nodes: new Map(graph.nodes.map(n => [n.id, { width: 120, height: 56 }])), labels: new Map() };
+  const positions = new Map(graph.nodes.map(n => [n.id, n.position]));
+  const variants = stretchLayouts(graph, sizes, [{ positions, turns: new Map() }], ["1:1", "3:4"]);
+  assert.ok(variants.length >= 1);
+  for (const { positions: next, stretch } of variants) {
+    const axis = stretch.axis, other = axis === "x" ? "y" : "x";
+    assert.ok(stretch.factor > 1 && stretch.factor <= 3);
+    const before = [...positions.values()], after = graph.nodes.map(n => next.get(n.id));
+    for (const [i, p] of before.entries()) {
+      assert.equal(after[i][other], p[other]);
+      for (const [j, q] of before.entries()) {
+        const d0 = q[axis] - p[axis], d1 = after[j][axis] - after[i][axis];
+        if (d0 === 0) assert.equal(d1, 0);                 // a column stays a column
+        if (d0 > 0) assert.ok(d1 >= d0);                   // order kept, gaps never shrink
+      }
+    }
+  }
+});
+
+test("拉开间距让各画框都能命中，且命中时选折点少的整齐方案", () => {
+  const nodes = [node("in", 0, 100), node("out", 2400, 100)], edges = [];
+  for (const [r, y] of [["A", 0], ["B", 200]]) for (let i = 0; i < 6; i++) {
+    nodes.push(node(r + i, 300 + i * 340, y));
+    edges.push(pipe(r + i + "-in", i ? r + (i - 1) : "in", r + i));
+    if (i === 5) edges.push(pipe(r + "-out", r + i, "out"));
+  }
+  const frames = ["1:1", "4:3", "3:4", "16:9", "21:9"];
+  const alternatives = arrangeFlowAlternatives({ nodes, edges }, { aspects: frames });
+  assert.deepEqual(alternatives.map(a => a.matched), frames.map(() => true));
+  for (const a of alternatives) assert.deepEqual([a.quality.crossings, a.quality.overlaps, a.quality.obstructions], [0, 0, 0], a.label);
+  // 3:4 and 21:9 stretch the 1:1 and 16:9 folds instead of a busier fold.
+  const bends = Object.fromEntries(alternatives.map(a => [a.label, a.quality.bends]));
+  assert.ok(bends["3:4"] <= bends["1:1"] && bends["21:9"] <= bends["16:9"]);
+  // With the default frames an 11-stage train, whose best fold is 1.40, now reaches 1:1.
+  const square = arrangeFlowGraph(chain(11)), q = routingQuality(square.graph, square.layout);
+  assert.equal(aspectRank(q.width, q.height, ["1:1"]).tier, 0, "比例 " + ratio(q));
 });
