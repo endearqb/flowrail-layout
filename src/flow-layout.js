@@ -1,0 +1,692 @@
+import { autoPort, automatic, autoPortOffset, connectedPorts, faceOf, labelSize, nodeSize, portInset } from "./flow-ports.js";
+import { routingQuality } from "./flow-routing.js";
+import { placeRanks, rankBranches, rankProcess, stageSpread } from "./flow-layers.js";
+import { distributionPlans, foldDistribution } from "./flow-compact.js";
+import { orderBranches, processComponents, recycleSides, returnTrains } from "./flow-order.js";
+export { autoPortOffset, connectedPorts, labelSize, nodeSize, portInset } from "./flow-ports.js";
+
+// All lengths are unzoomed border-box pixels, including labels.
+const HORIZONTAL = 144;
+const VERTICAL = 80;
+const BRANCH = 48;
+const LABEL_MARGIN = 20;
+const LANE = 28; // room for the widest arrowhead (24 px) between adjacent ports
+const otherAxis = axis => axis === "x" ? "y" : "x";
+const extent = axis => axis === "x" ? "width" : "height";
+
+function append(map, key, value) {
+  if (!map.has(key)) map.set(key, []);
+  map.get(key).push(value);
+}
+
+// When several nodes have exactly the same hint, establish a local order from
+// their hydraulic links. Parallel sources share a column; cycles get a stable cut.
+function separateCoincident(boxes, edges) {
+  const rows = new Map();
+  for (const box of boxes) append(rows, JSON.stringify([box.x, box.y]), box);
+  for (const group of rows.values()) {
+    if (group.length < 2 || !group.some(n => n.managed)) continue;
+    const pending = new Set(group);
+    const incoming = new Map();
+    for (const { source, target } of edges) {
+      if (pending.has(source) && pending.has(target) && source !== target) append(incoming, target, source);
+    }
+    let rank = 0;
+    while (pending.size) {
+      let layer = [...pending].filter(n => !(incoming.get(n) ?? []).some(p => pending.has(p)));
+      if (!layer.length) layer = [pending.values().next().value];
+      let lane = rank === 0 && group.some(n => n.locked) ? 1 : 0;
+      layer.forEach(n => {
+        if (!n.locked) { n.x += rank; n.y += lane++; }
+        pending.delete(n);
+      });
+      rank++;
+    }
+  }
+}
+
+function axisBetween(a, b) {
+  return Math.abs(a.x - b.x) / (a.width + b.width + 2 * BRANCH) >=
+    Math.abs(a.y - b.y) / (a.height + b.height + 2 * BRANCH) ? "x" : "y";
+}
+function portAxis(id) {
+  if (/^(left|right)(?:-|$)/.test(id)) return "x";
+  if (/^(top|bottom)(?:-|$)/.test(id)) return "y";
+  return null;
+}
+// A bank of tanks on the same row feeds the facing side of the collector, even
+// when the outside tank is much farther to the left or right than the collector.
+function bankAxis(hub, peer, peers) {
+  if (peers.length < 2) return null;
+  for (const axis of ["y", "x"]) {
+    const cross = otherAxis(axis);
+    if (Math.abs(peer[axis] - hub[axis]) < 1) continue;
+    if (peers.some(p => p !== peer && Math.abs(p[axis] - peer[axis]) < 1 &&
+        Math.abs(p[cross] - peer[cross]) >= 1)) return axis;
+  }
+  return null;
+}
+
+// Relax constraints in spatial order rather than flow order, so recycles are
+// ordinary edges. Nodes that shared a row/column keep that alignment.
+function spread(boxes, links, axis) {
+  const groups = new Map();
+  for (const n of boxes) append(groups, n[axis], n);
+  const rows = [...groups].sort(([a], [b]) => a - b);
+  function separation(prev, n) {
+    if (!prev.managed && !n.managed) return;
+    const rule = links.get(prev)?.get(n);
+    if ((rule?.axis ?? axisBetween(n, prev)) !== axis) return;
+    if (!rule) {
+      const cross = otherAxis(axis);
+      const [first, second] = n[cross] < prev[cross] ? [n, prev] : [prev, n];
+      const clearance = Math.max(BRANCH, first.after[cross] + second.before[cross] + 8);
+      if (second[cross] - first[cross] >= first[extent(cross)] + clearance) return;
+    }
+    return prev[extent(axis)] + Math.max(rule?.gap ?? BRANCH, prev.after[axis] + n.before[axis] + 8);
+  }
+  // Reserve space on the near side of a fixed card too. A forward-only sweep
+  // would push the following card, which a drag or a group move just pinned.
+  const ceilings = new Map();
+  if (boxes.some(n => n.locked)) {
+    const bounded = new Map();
+    for (const [hint, group] of [...rows].reverse()) {
+      let bound = group.some(n => n.locked) ? hint : Infinity;
+      for (const n of group) for (const [next, at] of bounded) {
+        const gap = separation(n, next);
+        if (gap !== undefined) bound = Math.min(bound, at - gap - n.shift[axis]);
+      }
+      if (Number.isFinite(bound)) {
+        ceilings.set(hint, bound);
+        for (const n of group) bounded.set(n, n.locked ? n.placed[axis] : bound + n.shift[axis]);
+      }
+    }
+  }
+  const placed = [];
+  let last = -Infinity;
+  for (const [hint, group] of rows) {
+    // Stretching one row must not collapse two distinct author hints into one.
+    let position = Math.max(last + 1, hint);
+    for (const n of group) {
+      if (n.locked) continue;
+      for (const prev of placed) {
+        const gap = separation(prev, n);
+        if (gap !== undefined) position = Math.max(position, prev.placed[axis] + gap - n.shift[axis]);
+      }
+    }
+    position = Math.min(position, ceilings.get(hint) ?? Infinity);
+    for (const n of group) if (!n.locked) n.placed[axis] = position + n.shift[axis];
+    placed.push(...group);
+    last = position;
+  }
+}
+
+const percentAt = (length, offset) => 100 * (offset - 1) / (length - 2);
+
+function centreNewChains(edges, routes, authored) {
+  for (const axis of ["x", "y"]) {
+    const chains = new Map(), targets = new Set();
+    for (const {edge, source, target} of edges) {
+      const route = routes.get(edge.id);
+      if (route?.axis !== axis || !authored.has(source.id) || !authored.has(target.id)) continue;
+      if (faceOf(route.sourceHandle, "source") === faceOf(route.targetHandle, "target")) continue;
+      const cross = otherAxis(axis);
+      if (source[cross] !== target[cross] || autoPortOffset(route.sourceHandle) !== 50 || autoPortOffset(route.targetHandle) !== 50) continue;
+      append(chains, source, target); append(chains, target, source); targets.add(target);
+    }
+    const seen = new Set(), cross = otherAxis(axis), dimension = extent(cross);
+    for (const first of [...chains.keys()].sort((a,b) => Number(targets.has(a)) - Number(targets.has(b)))) {
+      if (seen.has(first)) continue;
+      const pending = [first];
+      while (pending.length) {
+        const box = pending.pop();
+        if (seen.has(box)) continue;
+        seen.add(box);
+        box.shift[cross] = (first[dimension] - box[dimension]) / 2;
+        pending.push(...chains.get(box));
+      }
+    }
+  }
+}
+
+function remainingBranches(component, ranking, existingTrain, corridors) {
+  const anchored = new Set(), internal = new Set();
+  const overlaps = (a, b) => a !== b && a.placed.x < b.placed.x + b.width && b.placed.x < a.placed.x + a.width &&
+    a.placed.y < b.placed.y + b.height && b.placed.y < a.placed.y + a.height;
+  const keep = n => { n.locked = true; Object.assign(n, n.placed); };
+  for (const train of returnTrains(component.links)) {
+    const nodes = [...train.members];
+    if (nodes.some((a, i) => nodes.slice(i + 1).some(b => overlaps(a, b)))) continue;
+    for (const n of nodes) { keep(n); anchored.add(n); }
+    for (const link of component.links) {
+      if (!train.members.has(link.source) || !train.members.has(link.target)) continue;
+      internal.add(link);
+      const e = link.edge, c = train.corridors.get(e.id);
+      existingTrain.add(e.id);
+      if (c && (ranking || (faceOf(e.sourceHandle, "source") === c.from && faceOf(e.targetHandle, "target") === c.to))) corridors.set(e.id, c);
+    }
+  }
+  if (!internal.size) return [component];
+  const rest = component.links.filter(link => !internal.has(link));
+  const nodes = [...new Set(rest.flatMap(link => [link.source, link.target]))];
+  return processComponents(nodes, rest).filter(branch => {
+    // A clear, already positioned feed or outlet can keep its original run.
+    // Forks, joins and overlapping attachments are ranked against the fixed row.
+    const serial = new Set(branch.links.map(e => e.source)).size === branch.links.length &&
+      new Set(branch.links.map(e => e.target)).size === branch.links.length;
+    if (!serial || branch.nodes.some(n => !anchored.has(n) && component.nodes.some(b => overlaps(n, b)))) return true;
+    branch.nodes.forEach(keep);
+    for (const {edge} of branch.links) existingTrain.add(edge.id);
+    return false;
+  });
+}
+
+export function flowLayout(graph, sizes = { nodes: new Map(), labels: new Map() }, authoredNodes = new Set(), editedNodes = authoredNodes, ranking, processLanes = false) {
+  const positions = new Map(), routes = new Map(), portsByNode = new Map();
+  const hydraulic = graph.edges.filter(e => e.data?.kind !== "transfer");
+  const managed = new Set(authoredNodes);
+  for (const e of hydraulic) {
+    if (automatic(e.sourceHandle) || automatic(e.targetHandle)) { managed.add(e.source); managed.add(e.target); }
+  }
+  const hints = graph.ui_state?.layout_hints ?? {};
+  const boxes = graph.nodes.map(n => {
+    const hint = Object.hasOwn(hints, n.id) ? hints[n.id] : undefined;
+    const position = ranking === "automatic" && authoredNodes.has(n.id) && hint ? hint : n.position;
+    return { id: n.id, x: position.x, y: position.y, ...(sizes.nodes.get(n.id) ?? nodeSize(n)), locked: hint === null,
+      managed: managed.has(n.id), placed: { x: n.position.x, y: n.position.y }, shift: {x:0, y:0}, before: { x: 0, y: 0 }, after: { x: 0, y: 0 } };
+  });
+  const byId = new Map(boxes.map(n => [n.id, n]));
+  const edges = hydraulic.map(edge => ({ edge, source: byId.get(edge.source), target: byId.get(edge.target) }))
+    .filter(item => item.source && item.target && item.source !== item.target);
+  separateCoincident(boxes, edges);
+  const components = processComponents(boxes, edges);
+  const plans = [], rankedAxes = new Map(), sidePorts = new Map(), unranked = [], withReturns = [];
+  const corridors = new Map(), existingTrain = new Set();
+  let tryProcess = false;
+  const zones = new Map();
+  if (ranking) {
+    for (const zone of graph.ui_state?.zones ?? []) {
+      for (const id of zone.node_ids) zones.set(id, zone.id);
+    }
+  }
+  const place = plan => placeRanks(plan, BRANCH, plan.axis === "x" ? HORIZONTAL : VERTICAL, LANE);
+  for (const component of components.flatMap(c => remainingBranches(c, ranking, existingTrain, corridors))) {
+    const eligible = ranking && component.nodes.some(n => authoredNodes.has(n.id));
+    const plan = eligible && ((processLanes && rankProcess(component, zones, processLanes)) || rankBranches(component, zones, ranking === "automatic"));
+    if (eligible && (!plan || plan.rows[0].length > 1) && component.links.length > 1) tryProcess = true;
+    if (plan) {
+      plan.anchors = new Set(component.nodes.filter(n => n.locked || !authoredNodes.has(n.id)));
+      plans.push(plan);
+      place(plan);
+      for (const link of component.links) {
+        const { edge, source, target } = link;
+        rankedAxes.set(edge.id, plan.axis);
+        if (!plan.lanes || plan.returns.has(link) || plan.next.get(source) === target) continue;
+        const cross = otherAxis(plan.axis);
+        const delta = target[cross] - source[cross];
+        if (!delta) continue;
+        const sides = cross === "x" ? ["left", "right"] : ["top", "bottom"];
+        sidePorts.set(edge.id, {
+          from: plan.next.has(source) && sides[Number(delta > 0)],
+          to: plan.prev.has(target) && sides[Number(delta < 0)],
+        });
+      }
+      if (plan.returns?.size) withReturns.push({ ...component, axis: plan.axis, direction: plan.direction });
+    } else if (eligible && ranking === "automatic") {
+      // A new recycle may close a formerly layered DAG. Route it around the
+      // approved drawing, not the original hints from its first authoring batch.
+      for (const n of component.nodes) Object.assign(n, n.placed);
+      separateCoincident(component.nodes, component.links);
+      unranked.push(...processComponents(component.nodes, component.links));
+    } else unranked.push(component);
+  }
+  const unrankedAuthors = ranking === "automatic" ? editedNodes : authoredNodes;
+  orderBranches(unranked, unrankedAuthors);
+  const recycles = recycleSides(unranked.concat(withReturns));
+  if (!managed.size) return { positions, routes, portsByNode, recycles, corridors, plans };
+  const incoming = new Map(), outgoing = new Map();
+  for (const { source, target } of edges) {
+    append(incoming, target, source);
+    append(outgoing, source, target);
+  }
+  const faces = new Map();
+  const keepsLane = box => !authoredNodes.has(box.id) ||
+    (!editedNodes.has(box.id) && box.x === box.placed.x && box.y === box.placed.y);
+  for (const { edge, source, target } of edges) {
+    if (!automatic(edge.sourceHandle) && !automatic(edge.targetHandle)) continue;
+    const fixed = [edge.sourceHandle, edge.targetHandle].find(id => !automatic(id));
+    // An untouched diagonal keeps its approved orientation as labels stretch the
+    // canvas. Moving a node or creating a bank of parallel streams can choose afresh.
+    const keepAxis = autoPort.test(edge.sourceHandle) && autoPort.test(edge.targetHandle) && keepsLane(source) && keepsLane(target);
+    let axis = portAxis(fixed) ?? rankedAxes.get(edge.id) ?? (keepAxis ? portAxis(edge.sourceHandle) : null) ??
+      bankAxis(target, source, incoming.get(target)) ?? bankAxis(source, target, outgoing.get(source)) ?? axisBetween(source, target);
+    if (source[axis] === target[axis]) axis = otherAxis(axis);
+    const forward = target[axis] >= source[axis];
+    const sides = axis === "x" ? ["left", "right"] : ["top", "bottom"];
+    // Keep the main water pipe on its own face. A new recycle docks at the
+    // outer side of both tanks; already approved and manual handles keep their sides.
+    let from = sides[forward ? 1 : 0], to = sides[forward ? 0 : 1];
+    if (sidePorts.has(edge.id)) {
+      const side = sidePorts.get(edge.id);
+      from = side.from || from;
+      to = side.to || to;
+    } else if (keepAxis && !ranking && portAxis(edge.sourceHandle) !== portAxis(edge.targetHandle)) {
+      from = faceOf(edge.sourceHandle, "source");
+      to = faceOf(edge.targetHandle, "target");
+    }
+    if (recycles.has(edge.id) && !fixed) {
+      const existing = !authoredNodes.has(source.id) && !authoredNodes.has(target.id);
+      const keepSides = keepAxis && (existing || faceOf(edge.sourceHandle, "source") === faceOf(edge.targetHandle, "target"));
+      from = keepSides ? faceOf(edge.sourceHandle, "source") : recycles.get(edge.id);
+      to = keepSides ? faceOf(edge.targetHandle, "target") : recycles.get(edge.id);
+    }
+    if (existingTrain.has(edge.id)) {
+      if (edge.sourceHandle) from = faceOf(edge.sourceHandle, "source");
+      if (edge.targetHandle) to = faceOf(edge.targetHandle, "target");
+      const c = corridors.get(edge.id);
+      if (c) { from = c.from; to = c.to; }
+    }
+    const route = { axis, approach: 0, sourceHandle: edge.sourceHandle, targetHandle: edge.targetHandle };
+    routes.set(edge.id, route);
+    for (const [end, box, peer, face] of [
+      ["source", source, target, from], ["target", target, source, to],
+    ]) {
+      if (!automatic(edge[end + "Handle"])) continue;
+      append(faces, JSON.stringify([box.id, face]), { end, face, peer, box, edge, route, cross: otherAxis(portAxis(face)) });
+    }
+  }
+  // A manually chosen handle keeps its side and ID. Reserve its share of a
+  // mixed face as well, including handles deliberately shared by several edges.
+  for (const edge of graph.edges) {
+    for (const end of ["source", "target"]) {
+      const id = edge[end + "Handle"] ?? null;
+      if (automatic(id) && edge.data?.kind !== "transfer") continue;
+      const face = faceOf(id, end);
+      const ports = faces.get(JSON.stringify([edge[end], face]));
+      if (!ports || ports.some(p => p.fixed && p.handle === id && p.end === end)) continue;
+      const peer = byId.get(edge[end === "source" ? "target" : "source"]);
+      if (peer) ports.push({ end, fixed: true, handle: id, face, peer, box: byId.get(edge[end]), edge, cross: ports[0].cross });
+    }
+  }
+  for (const ports of faces.values()) {
+    const { cross, box } = ports[0];
+    const size = extent(cross);
+    if (!portsByNode.has(box.id)) portsByNode.set(box.id, { width: 0, height: 0, offsets: new Map() });
+    const faceSize = portsByNode.get(box.id);
+    ports.sort((a, b) => a.peer[cross] - b.peer[cross] || a.edge.id.localeCompare(b.edge.id));
+    // Flow labels sit on the straight leaving their source. Size a split for
+    // adjacent labels even when its branches end at different tanks.
+    const lastByPeer = new Map();
+    let lastSource;
+    let pitch = LANE;
+    for (const [index, p] of ports.entries()) {
+      const half = (sizes.labels.get(p.edge.id) ?? labelSize(p.edge))[size] / 2;
+      for (const last of [lastByPeer.get(p.peer), p.end === "source" && lastSource]) {
+        if (last) pitch = Math.max(pitch, (last.half + half + 8) / (index - last.index));
+      }
+      const current = { index, half };
+      lastByPeer.set(p.peer, current);
+      if (p.end === "source") lastSource = current;
+    }
+    if (ports.length > 1) {
+      faceSize[size] = Math.max(faceSize[size], (ports.length + 1) * pitch);
+      box[size] = Math.max(box[size], faceSize[size]);
+    }
+    ports.forEach((p, i) => {
+      if (p.fixed) faceSize.offsets.set(p.end + ":" + p.handle, 100 * (i + 1) / (ports.length + 1));
+      else p.route[p.end + "Handle"] = p.face + "-aw-auto-" + (i + 1) + "-" + ports.length;
+    });
+    // Outside sources turn closest to the collector. Each approach gets its own rail.
+    const inputs = ports.filter(p => p.end === "target" && !p.fixed);
+    const ranks = new Map([...new Set([box[cross], ...inputs.map(p => p.peer[cross])])]
+      .sort((a, b) => a - b).map((v, i) => [v, i]));
+    const distance = p => Math.abs(ranks.get(p.peer[cross]) - ranks.get(box[cross]));
+    inputs.sort((a, b) => distance(b) - distance(a));
+    inputs.forEach((p, i) => { if (inputs.length > 1) p.route.approach = 40 + i * LANE; });
+  }
+  plans.forEach(place);
+  centreNewChains(plans.length ? edges.filter(({ edge }) => !rankedAxes.has(edge.id)) : edges, routes, unrankedAuthors);
+  const links = new Map(boxes.map(n => [n, new Map()]));
+  const port = connectedPorts(graph.edges, routes, portsByNode);
+  function commonPort(source, target, edge, route, placed) {
+    const axis = route.axis, cross = otherAxis(axis), size = extent(cross);
+    const s = port(edge, "source"), t = port(edge, "target");
+    if (portAxis(s.side) !== axis || portAxis(t.side) !== axis || s.side === t.side) return null;
+    const a = placed ? source.placed[cross] : source[cross] + source.shift[cross];
+    const b = placed ? target.placed[cross] : target[cross] + target.shift[cross];
+    const lo = Math.max(a, b) + 12, hi = Math.min(a + source[size], b + target[size]) - 12;
+    if (lo > hi) return null;
+    const first = a + portInset(source[size], s.percent);
+    const last = b + portInset(target[size], t.percent);
+    if (!s.movable && !t.movable && Math.abs(first - last) > 0.5) return null;
+    const desired = !t.movable ? last : first;
+    if ((!s.movable || !t.movable) && (desired < lo || desired > hi)) return null;
+    const common = Math.max(lo, Math.min(hi, desired));
+    if (placed) {
+      const forward = s.side === "bottom" || s.side === "right";
+      const start = forward ? source : target, finish = forward ? target : source;
+      const near = start.placed[axis] + start[extent(axis)], far = finish.placed[axis];
+      if (far <= near || boxes.some(n => n !== source && n !== target &&
+        n.placed[axis] < far && n.placed[axis] + n[extent(axis)] > near &&
+        n.placed[cross] - 12 < common && common < n.placed[cross] + n[size] + 12)) return null;
+    }
+    return common;
+  }
+  for (const { edge, source, target } of edges) {
+    const route = routes.get(edge.id);
+    if (!route || corridors.has(edge.id)) continue;
+    if (recycles.has(edge.id) && faceOf(route.sourceHandle, "source") === faceOf(route.targetHandle, "target")) continue;
+    const axis = route.axis, cross = otherAxis(axis);
+    const common = commonPort(source, target, edge, route, false);
+    const sourceOffset = common === null ? portInset(source[extent(cross)], port(edge, "source").percent) :
+      common - source[cross] - source.shift[cross];
+    const targetOffset = portInset(target[extent(cross)], port(edge, "target").percent);
+    if (common === null && Math.abs(source[cross] + source.shift[cross] + sourceOffset -
+      target[cross] - target.shift[cross] - targetOffset) > 0.5) route.approach ||= 40;
+    const label = sizes.labels.get(edge.id) ?? labelSize(edge);
+    const half = label[extent(cross)] / 2;
+    source.before[cross] = Math.max(source.before[cross], half - sourceOffset);
+    source.after[cross] = Math.max(source.after[cross], half + sourceOffset - source[extent(cross)]);
+    // An elbow reserves an approach after the label-bearing straight, including
+    // the handle overhang and the rounded corner.
+    const gap = Math.max(axis === "x" ? HORIZONTAL : VERTICAL, label[extent(axis)] + 2 * LABEL_MARGIN) +
+      (route.approach ? route.approach + 24 : 0);
+    const rule = { axis, gap: Math.max(gap, links.get(source).get(target)?.gap ?? 0) };
+    links.get(source).set(target, rule);
+    links.get(target).set(source, rule);
+  }
+  spread(boxes, links, "x");
+  spread(boxes, links, "y");
+  for (const n of boxes) positions.set(n.id, n.placed);
+  for (const {edge, source, target} of edges) {
+    const route = routes.get(edge.id);
+    if (!route) continue;
+    const cross = otherAxis(route.axis), size = extent(cross), common = commonPort(source, target, edge, route, true);
+    if (common === null) continue;
+    for (const [end, box] of [["source", source], ["target", target]]) {
+      const { id, movable } = port(edge, end);
+      if (movable) portsByNode.get(box.id).offsets.set(end + ":" + id, percentAt(box[size], common - box.placed[cross]));
+    }
+    route.approach = 0;
+  }
+  return { positions, routes, portsByNode, recycles, corridors, plans, tryProcess };
+}
+
+// An edit can span several components. Follow only hydraulic links from this batch;
+// an unrelated component's positions and port numbers must never enter the receipt.
+function growthScope(graph, topology) {
+  const added = new Set(topology.filter(op => op.kind === "add_node").map(op => op.id));
+  const changedEdges = new Set(topology.filter(op => op.id && (op.kind === "add_edge" || op.kind === "reconnect_edge")).map(op => op.id));
+  if (!added.size && !changedEdges.size) return;
+  const incident = new Map(), touched = new Set(added);
+  for (const e of graph.edges) {
+    if (e.data?.kind === "transfer") continue;
+    append(incident, e.source, e);
+    append(incident, e.target, e);
+    if (changedEdges.has(e.id)) { touched.add(e.source); touched.add(e.target); }
+  }
+  const edges = new Set();
+  for (const id of touched) for (const e of incident.get(id) ?? []) {
+    touched.add(e.source);
+    touched.add(e.target);
+    edges.add(e.id);
+  }
+  const hints = graph.ui_state?.layout_hints ?? {};
+  const nodes = new Set([...touched].filter(id => Object.hasOwn(hints, id) ? hints[id] !== null : added.has(id)));
+  return { nodes, edges };
+}
+
+// Freeze the host's proposed positions and ports together with its reviewed edits.
+// Only the sparse patch is included in the approval receipt.
+export function proposalFlowLayout(graph, topology, changes, viewport, bindings) {
+  const arrange = topology.some(op => op.kind === "arrange_layout");
+  const spatial = arrange || topology.some(op => ["add_node", "move_node", "add_edge", "reconnect_edge", "delete_edge", "delete_node", "rename_node"].includes(op.kind));
+  if (!spatial && !changes.some(op => op.field === "flow_rate" || op.field === "volume")) return;
+  const edited = new Set(topology.filter(op => op.kind === "add_node" || op.kind === "move_node").map(op => op.id));
+  const scope = arrange ? undefined : growthScope(graph, topology);
+  const authored = arrange ? new Set(graph.nodes.filter(n => graph.ui_state?.layout_hints?.[n.id] !== null).map(n => n.id)) : scope?.nodes ?? edited;
+  const ranking = arrange ? "arrange" : scope?.nodes.size || scope?.edges.size ? "automatic" : undefined;
+  const layout = flowLayout(graph, undefined, authored, edited, ranking);
+  // Score neighbouring branches with both established return corridors in
+  // place, even when a generic whole-graph layout would keep the old ports.
+  const returnPorts = ranking && layout.corridors.size ? layoutPatch(graph, {
+    positions: new Map(), routes: new Map([...layout.corridors.keys()].map(id => [id, layout.routes.get(id)])),
+  }, scope) : undefined;
+  const base = returnPorts ? copyGeometry(graph) : graph;
+  applyFlowLayout(base, returnPorts);
+  const distribution = viewport && ranking ? distributionPlans(graph, scope) : [];
+  let selected = distribution.length ? viewportPatch(base, layout, distribution, viewport, bindings, scope, authored) :
+    standardPatch(base, layout, scope, authored, edited);
+  if (layout.tryProcess) selected = processPatch(base, selected, ranking, authored, edited, scope, viewport, bindings);
+  if (ranking && layout.corridors.size) selected = placeSideFeeds(base, selected, layout.corridors, authored, scope, bindings);
+  if (!returnPorts) return selected;
+  applyFlowLayout(base, selected);
+  return savedGeometryPatch(graph, base, scope);
+}
+
+// A side feed entering the middle of a preserved train can cross its return
+// rail even when the feed card is clear. Try both faces against the actual
+// routing, changing only that source and the slots incident to its connection.
+function placeSideFeeds(graph, selected, corridors, writable, scope, bindings) {
+  const axes = new Map();
+  for (const {row, axis} of corridors.values()) for (const id of row.slice(1, -1)) axes.set(id, axis);
+  const water = graph.edges.filter(e => e.data?.kind !== "transfer");
+  const upstream = new Set(water.map(e => e.target)), outlets = Map.groupBy(water, e => e.source);
+  const feeds = water.filter(e => axes.has(e.target) && writable.has(e.source) && !upstream.has(e.source) && outlets.get(e.source).length === 1);
+  if (!feeds.length) return selected;
+  const sizes = proposedSizes(graph, bindings);
+  let best = copyGeometry(graph);
+  applyFlowLayout(best, selected);
+  const score = g => routingQuality(g, flowLayout(g, sizes), sizes);
+  let quality = score(best), changed = false;
+  for (const feed of feeds) {
+    if (!quality.obstructions && !quality.crossings && !quality.overlaps) break;
+    const base = best, axis = axes.get(feed.target), cross = otherAxis(axis);
+    const source = base.nodes.find(n => n.id === feed.source), target = base.nodes.find(n => n.id === feed.target);
+    const a = sizes.nodes.get(source.id), b = sizes.nodes.get(target.id);
+    const near = source.position[cross] < target.position[cross] ? -1 : 1;
+    const faces = axis === "x" ? ["top", "bottom"] : ["left", "right"];
+    const incident = new Set(water.filter(e => e.source === target.id || e.target === target.id).map(e => e.id));
+    for (const sign of [near, -near]) {
+      const from = faces[Number(sign < 0)], to = faces[Number(sign > 0)];
+      if ((!automatic(feed.sourceHandle) && faceOf(feed.sourceHandle, "source") !== from) ||
+          (!automatic(feed.targetHandle) && faceOf(feed.targetHandle, "target") !== to)) continue;
+      const trial = copyGeometry(base), edge = trial.edges.find(e => e.id === feed.id);
+      const p = {...target.position};
+      p[axis] += Math.round((b[extent(axis)] - a[extent(axis)]) / 2);
+      p[cross] += (sign < 0 ? -a[extent(cross)] : b[extent(cross)]) + sign * (cross === "y" ? VERTICAL : HORIZONTAL);
+      trial.nodes.find(n => n.id === source.id).position = p;
+      if (automatic(edge.sourceHandle)) edge.sourceHandle = from + "-aw-auto-1-1";
+      if (automatic(edge.targetHandle)) edge.targetHandle = to + "-aw-auto-1-1";
+      applyFlowLayout(trial, layoutPatch(trial, flowLayout(trial, sizes), {nodes: new Set([source.id]), edges: incident}));
+      const q = score(trial);
+      if (q.obstructions > quality.obstructions || q.overlaps > quality.overlaps || q.crossings > quality.crossings) continue;
+      if (q.obstructions < quality.obstructions || q.overlaps < quality.overlaps || q.crossings < quality.crossings ||
+          (best !== base && q.bends < quality.bends)) {
+        best = trial; quality = q; changed = true;
+      }
+    }
+  }
+  return changed ? savedGeometryPatch(graph, best, scope) : selected;
+}
+
+function processPatch(graph, selected, ranking, writable, edited, scope, viewport, bindings) {
+  const sizes = proposedSizes(graph, bindings);
+  const first = flowLayout(graph, sizes, writable, edited, ranking, "lanes");
+  const members = new Set(first.plans.filter(p => p.lanes).flatMap(p => p.rows.flat().map(n => n.id)));
+  if (!members.size) return selected;
+  const trainScope = {
+    nodes: new Set([...writable].filter(id => members.has(id))),
+    edges: new Set(graph.edges.filter(e => members.has(e.source) && members.has(e.target) && (!scope || scope.edges.has(e.id))).map(e => e.id)),
+  };
+  const base = copyGeometry(graph);
+  if (selected) applyFlowLayout(base, {
+    nodes: selected.nodes.filter(n => !members.has(n.id)), edges: selected.edges.filter(e => !trainScope.edges.has(e.id)),
+  });
+  function score(g) {
+    const q = routingQuality(g, flowLayout(g, sizes), sizes);
+    const fit = viewport ? Math.min(viewport.width / q.width, viewport.height / q.height) : 1;
+    return { ...q, fit };
+  }
+  let best = base, quality = score(base);
+  const baseline = quality;
+  function consider(patch) {
+    if (!patch) return;
+    const copy = copyGeometry(best);
+    applyFlowLayout(copy, patch);
+    // Save the positions and automatic slots that a reopened canvas uses.
+    for (let i = 0; i < 4; i++) {
+      const settled = layoutPatch(copy, flowLayout(copy, sizes), trainScope);
+      if (!settled) break;
+      applyFlowLayout(copy, settled);
+    }
+    const q = score(copy);
+    if (q.obstructions > baseline.obstructions || q.crossings > baseline.crossings || q.overlaps > baseline.overlaps) return;
+    // If the old drawing can be improved safely, prefer a candidate that fits
+    // at React Flow's minimum zoom before comparing its remaining crossings.
+    const order = q.obstructions - quality.obstructions || q.overlaps - quality.overlaps ||
+      Number(quality.fit >= 0.1) - Number(q.fit >= 0.1) || q.crossings - quality.crossings || q.bends - quality.bends;
+    if (order < 0 || (!order && q.fit > quality.fit * 1.005)) { best = copy; quality = q; }
+  }
+  if (selected) consider(selected);
+  const styles = ["lanes", "stages", ...(viewport ? ["transpose"] : []), "aligned", "standard"];
+  let input = graph;
+  for (let pass = 0; pass < 6; pass++) {
+    // Initial placement hints belong to the authoring batch. Subsequent
+    // comparisons start from the accepted geometry, just like a saved drawing.
+    const mode = pass ? "arrange" : ranking;
+    for (const style of styles) {
+      let trial;
+      if (style === "aligned" || style === "standard") trial = flowLayout(input, undefined, writable, edited, style === "standard" ? mode : undefined);
+      else trial = !pass && style === "lanes" ? first : flowLayout(input, sizes, writable, edited, mode, style);
+      consider(layoutPatch(best, trial, trainScope));
+    }
+    if (input === best) break;
+    input = best;
+  }
+  if (best === base && ranking === "automatic") return selected;
+  return savedGeometryPatch(graph, best, scope);
+}
+
+function savedGeometryPatch(graph, next, scope) {
+  return layoutPatch(graph, { positions: new Map(next.nodes.map(n => [n.id, n.position])), routes: new Map(next.edges.map(e => [e.id, e])) }, scope);
+}
+function standardPatch(graph, layout, scope, authored, edited) {
+  const patch = layoutPatch(graph, layout, scope);
+  if (!patch || !layout.plans?.length) return patch;
+  // Score what reopening a saved patch would actually draw. The same router
+  // sees every component, including neighbouring trains and fixed manual ports.
+  const current = flowLayout(graph);
+  const baseline = routingQuality(graph, current);
+  const spread = stageSpread(layout.plans, graph, current.positions);
+  function improves(candidate) {
+    const copy = copyGeometry(graph);
+    applyFlowLayout(copy, candidate);
+    const opened = flowLayout(copy), score = routingQuality(copy, opened);
+    if (score.obstructions !== baseline.obstructions) return score.obstructions < baseline.obstructions;
+    if (score.crossings > baseline.crossings || score.overlaps > baseline.overlaps) return false;
+    if (score.crossings < baseline.crossings || score.overlaps < baseline.overlaps) return true;
+    if (score.bends !== baseline.bends) return score.bends < baseline.bends;
+    return stageSpread(layout.plans, copy, opened.positions) < spread - 0.5;
+  }
+  if (improves(patch)) return patch;
+  const aligned = layoutPatch(graph, flowLayout(graph, undefined, authored, edited), scope);
+  if (aligned && improves(aligned)) return aligned;
+  // Freeze automatic ports/clearances already on screen without moving a good drawing.
+  return layoutPatch(graph, current, scope);
+}
+
+function copyGeometry(graph) {
+  return { ...graph, nodes: graph.nodes.map(n => ({ ...n })), edges: graph.edges.map(e => ({ ...e })) };
+}
+
+function proposedSizes(graph, bindings) {
+  // The host has the binding even before the card mounts. Include the UDM
+  // badge and its bound-model row when reserving destination lanes.
+  return { nodes: new Map(graph.nodes.map(n => {
+    const size = nodeSize(n);
+    if (n.type === "udm") size.height += bindings?.[n.id] ? 60 : 28;
+    return [n.id, size];
+  })), labels: new Map() };
+}
+
+export function unchangedLayoutReason(graph, bindings) {
+  const fixed = graph.nodes.filter(n => graph.ui_state?.layout_hints?.[n.id] === null).length;
+  const water = graph.edges.filter(e => e.data?.kind !== "transfer");
+  if (!water.length) return "保留当前布局。还没有可用于排列工序的水力连线。";
+  if (fixed === graph.nodes.length) return "保留当前布局。所有节点的位置均已手动固定，现有端口也无需调整。";
+  const ports = water.reduce((sum, e) => sum + Number(!automatic(e.sourceHandle)) + Number(!automatic(e.targetHandle)), 0);
+  const constraints = [fixed && fixed + " 个手动位置", ports && ports + " 个手选端口"].filter(Boolean);
+  const sizes = proposedSizes(graph, bindings);
+  const quality = routingQuality(graph, flowLayout(graph, sizes), sizes);
+  const conflicts = [quality.obstructions && "遮挡", quality.crossings && "交叉", quality.overlaps && "共线重叠"].filter(Boolean);
+  const reason = conflicts.length ? "试排未找到能继续改善" + conflicts.join("、") + "的方案。" : "现有管线已错开，试排没有进一步改善。";
+  return "保留当前布局。" + reason + (constraints.length ? "已保留 " + constraints.join("和") + "。" : "");
+}
+function viewportPatch(graph, layered, plans, viewport, bindings, scope, writable) {
+  const sizes = proposedSizes(graph, bindings);
+  function score(candidate) {
+    const q = routingQuality(candidate, flowLayout(candidate, sizes), sizes);
+    return { ...q, fit: Math.min(viewport.width / q.width, viewport.height / q.height) };
+  }
+  function better(next, best) {
+    if (next.obstructions !== best.obstructions) return next.obstructions < best.obstructions;
+    if (next.crossings > best.crossings || next.overlaps > best.overlaps) return false;
+    if (next.crossings < best.crossings || next.overlaps < best.overlaps) return true;
+    if (Math.abs(next.fit - best.fit) > Math.max(next.fit, best.fit) * 0.005) return next.fit > best.fit;
+    return next.bends < best.bends;
+  }
+  let best = score(graph), selected;
+  const layeredPatch = layoutPatch(graph, layered, scope);
+  function consider(copy, patch) {
+    if (!patch) return;
+    const next = score(copy);
+    if (better(next, best)) { best = next; selected = patch; }
+  }
+  const base = copyGeometry(graph);
+  applyFlowLayout(base, layeredPatch);
+  consider(base, layeredPatch);
+  for (const four of [false, true]) {
+    if (four && !plans.some(plan => plan.clusters.length >= 4)) continue;
+    const positions = new Map(), routes = new Map();
+    for (const plan of plans) {
+      const folded = foldDistribution(plan, graph, sizes, writable, four);
+      for (const [id, p] of folded.positions) positions.set(id, p);
+      for (const [id, r] of folded.routes) routes.set(id, r);
+    }
+    const copy = copyGeometry(base);
+    applyFlowLayout(copy, layoutPatch(base, { positions, routes }, scope));
+    const opened = flowLayout(copy, sizes);
+    // Freeze final slots, and the intended coordinates rather than a transient
+    // rendering displacement. On reopen the renderer measures real border boxes.
+    const final = { positions: new Map(copy.nodes.map(n => [n.id, n.position])),
+      routes: new Map(copy.edges.map(e => [e.id, routes.has(e.id) ? opened.routes.get(e.id) ?? e : e])) };
+    const patch = layoutPatch(graph, final, scope);
+    applyFlowLayout(copy, patch);
+    consider(copy, patch);
+  }
+  return selected;
+}
+
+function layoutPatch(graph, { positions, routes }, scope) {
+  const nodes = [], edges = [];
+  for (const n of graph.nodes) {
+    if (graph.ui_state?.layout_hints?.[n.id] === null || (scope && !scope.nodes.has(n.id))) continue;
+    const p = positions.get(n.id);
+    if (p && (p.x !== n.position.x || p.y !== n.position.y)) nodes.push({ id: n.id, ...p });
+  }
+  for (const e of graph.edges) {
+    if (scope && !scope.edges.has(e.id)) continue;
+    const r = routes.get(e.id);
+    if (r && (r.sourceHandle !== e.sourceHandle || r.targetHandle !== e.targetHandle))
+      edges.push({ id: e.id, sourceHandle: r.sourceHandle, targetHandle: r.targetHandle });
+  }
+  if (nodes.length || edges.length) return { nodes, edges };
+}
+
+export function applyFlowLayout(graph, patch) {
+  if (!patch) return;
+  const nodes = new Map(graph.nodes.map(n => [n.id, n])), edges = new Map(graph.edges.map(e => [e.id, e]));
+  for (const { id, x, y } of patch.nodes) nodes.get(id).position = { x, y };
+  for (const { id, sourceHandle, targetHandle } of patch.edges) Object.assign(edges.get(id), { sourceHandle, targetHandle });
+}
