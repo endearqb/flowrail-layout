@@ -3,6 +3,7 @@ import { routingQuality } from "./flow-routing.js";
 import { placeRanks, rankBranches, rankProcess, stageSpread } from "./flow-layers.js";
 import { distributionPlans, foldDistribution } from "./flow-compact.js";
 import { orderBranches, processComponents, recycleSides, returnTrains } from "./flow-order.js";
+import { aspectRank, boundsOf, DEFAULT_ASPECTS, foldLayouts } from "./flow-aspect.js";
 export { autoPortOffset, connectedPorts, labelSize, nodeSize, portInset } from "./flow-ports.js";
 
 // All lengths are unzoomed border-box pixels, including labels.
@@ -260,7 +261,11 @@ export function flowLayout(graph, sizes = { nodes: new Map(), labels: new Map() 
     const keepAxis = autoPort.test(edge.sourceHandle) && autoPort.test(edge.targetHandle) && keepsLane(source) && keepsLane(target);
     let axis = portAxis(fixed) ?? rankedAxes.get(edge.id) ?? (keepAxis ? portAxis(edge.sourceHandle) : null) ??
       bankAxis(target, source, incoming.get(target)) ?? bankAxis(source, target, outgoing.get(source)) ?? axisBetween(source, target);
-    if (source[axis] === target[axis]) axis = otherAxis(axis);
+    // An approved U turn (both automatic ends on one face, e.g. a folded band)
+    // keeps that face on reopening, even when the two cards line up exactly.
+    const uTurn = keepAxis && !ranking && !recycles.has(edge.id) &&
+      faceOf(edge.sourceHandle, "source") === faceOf(edge.targetHandle, "target");
+    if (source[axis] === target[axis] && !uTurn) axis = otherAxis(axis);
     const forward = target[axis] >= source[axis];
     const sides = axis === "x" ? ["left", "right"] : ["top", "bottom"];
     // Keep the main water pipe on its own face. A new recycle docks at the
@@ -270,7 +275,7 @@ export function flowLayout(graph, sizes = { nodes: new Map(), labels: new Map() 
       const side = sidePorts.get(edge.id);
       from = side.from || from;
       to = side.to || to;
-    } else if (keepAxis && !ranking && portAxis(edge.sourceHandle) !== portAxis(edge.targetHandle)) {
+    } else if (uTurn || (keepAxis && !ranking && portAxis(edge.sourceHandle) !== portAxis(edge.targetHandle))) {
       from = faceOf(edge.sourceHandle, "source");
       to = faceOf(edge.targetHandle, "target");
     }
@@ -438,7 +443,7 @@ function growthScope(graph, topology) {
 
 // Freeze the host's proposed positions and ports together with its reviewed edits.
 // Only the sparse patch is included in the approval receipt.
-export function proposalFlowLayout(graph, topology, changes, viewport, bindings) {
+export function proposalFlowLayout(graph, topology, changes, viewport, bindings, { aspects = DEFAULT_ASPECTS } = {}) {
   const arrange = topology.some(op => op.kind === "arrange_layout");
   const spatial = arrange || topology.some(op => ["add_node", "move_node", "add_edge", "reconnect_edge", "delete_edge", "delete_node", "rename_node"].includes(op.kind));
   if (!spatial && !changes.some(op => op.field === "flow_rate" || op.field === "volume")) return;
@@ -459,9 +464,62 @@ export function proposalFlowLayout(graph, topology, changes, viewport, bindings)
     standardPatch(base, layout, scope, authored, edited);
   if (layout.tryProcess) selected = processPatch(base, selected, ranking, authored, edited, scope, viewport, bindings);
   if (ranking && layout.corridors.size) selected = placeSideFeeds(base, selected, layout.corridors, authored, scope, bindings);
+  if (arrange && aspects?.length) selected = aspectPatch(base, selected, aspects, bindings);
   if (!returnPorts) return selected;
   applyFlowLayout(base, selected);
   return savedGeometryPatch(graph, base, scope);
+}
+
+// An explicit arrangement prefers the frames in `aspects`, in order. Fold the
+// selected drawing into serpentine bands and/or transpose it, then route every
+// candidate. Conflicts still decide first: a fold may not add obstructions,
+// crossings or shared runs. Among equally clean drawings the nearer preferred
+// frame wins, then fewer bends, then the drawing already selected.
+function aspectPatch(graph, selected, aspects, bindings) {
+  const sizes = proposedSizes(graph, bindings);
+  const base = copyGeometry(graph);
+  applyFlowLayout(base, selected);
+  const locked = base.nodes.filter(n => base.ui_state?.layout_hints?.[n.id] === null);
+  function score(g) {
+    const q = routingQuality(g, flowLayout(g, sizes), sizes);
+    return { ...q, ...aspectRank(q.width, q.height, aspects) };
+  }
+  const compare = (q, b) => q.obstructions - b.obstructions || q.crossings - b.crossings || q.overlaps - b.overlaps ||
+    q.tier - b.tier || (Math.abs(q.distance - b.distance) > 0.02 ? q.distance - b.distance : 0) || q.bends - b.bends;
+  let best = base, quality = score(base);
+  // Route only the folds whose card box is closest to a preferred frame.
+  const candidates = foldLayouts(base, sizes).map(c => {
+    const { width, height } = boundsOf(base, sizes, c.positions);
+    return { ...c, rank: aspectRank(width, height, aspects) };
+  }).filter(c => c.rank.tier <= quality.tier)
+    .sort((a, b) => a.rank.tier - b.rank.tier || a.rank.distance - b.rank.distance).slice(0, 8);
+  for (const { positions, turns } of candidates) {
+    // Manually fixed cards stay put: translate the fold onto them, or skip it.
+    const shifts = locked.map(n => ({ x: n.position.x - positions.get(n.id).x, y: n.position.y - positions.get(n.id).y }));
+    if (shifts.some(d => Math.abs(d.x - shifts[0].x) > 0.5 || Math.abs(d.y - shifts[0].y) > 0.5)) continue;
+    const shift = shifts[0] ?? { x: 0, y: 0 };
+    const copy = copyGeometry(base);
+    for (const n of copy.nodes) {
+      const p = positions.get(n.id);
+      if (p) n.position = { x: p.x + shift.x, y: p.y + shift.y };
+    }
+    // Let the ports follow the new geometry, as on a freshly drawn canvas.
+    // Pipes turning between nested bands leave and enter on the band's end face.
+    for (const e of copy.edges) {
+      if (e.data?.kind === "transfer") continue;
+      const face = turns.get(e.id);
+      if (automatic(e.sourceHandle)) e.sourceHandle = face && face + "-aw-auto-1-1";
+      if (automatic(e.targetHandle)) e.targetHandle = face && face + "-aw-auto-1-1";
+    }
+    for (let i = 0; i < 4; i++) {
+      const settled = layoutPatch(copy, flowLayout(copy, sizes));
+      if (!settled) break;
+      applyFlowLayout(copy, settled);
+    }
+    const q = score(copy);
+    if (compare(q, quality) < 0) { best = copy; quality = q; }
+  }
+  return best === base ? selected : savedGeometryPatch(graph, best);
 }
 
 // A side feed entering the middle of a preserved train can cross its return

@@ -1,4 +1,4 @@
-import { arrangeFlowGraph, drawFlowGraph, labelSize, nodeSize, routingQuality } from "../index.js";
+import { arrangeFlowGraph, DEFAULT_ASPECTS, drawFlowGraph, labelSize, nodeSize, routingQuality } from "../index.js";
 
 const emptySizes = () => ({ nodes: new Map(), labels: new Map() });
 const kinds = { input: "进水", output: "出水", asm1: "生化池", tank: "构筑物" };
@@ -14,8 +14,9 @@ const auto = side => side + "-aw-auto-1-1";
 
 // Each step is a complete model state. The public API computes its cards, routes,
 // label positions and counts. Only the transition between two drawings is animated.
-function frame(graph, title, note, { viewport, sizes = emptySizes(), focus = [] } = {}) {
-  const drawing = viewport ? arrangeFlowGraph(graph, { viewport, sizes }) : drawFlowGraph(graph, { sizes });
+// The original scenes demonstrate the viewport rules alone: `aspects: []`.
+function frame(graph, title, note, { viewport, sizes = emptySizes(), focus = [], aspects = [] } = {}) {
+  const drawing = viewport ? arrangeFlowGraph(graph, { viewport, sizes, aspects }) : drawFlowGraph(graph, { sizes });
   const model = drawing.graph ?? graph;
   const nodes = model.nodes.map(n => {
     const size = sizes.nodes.get(n.id) ?? nodeSize(n);
@@ -126,6 +127,30 @@ function warehouse() {
       { viewport: { width: 439, height: 600 } })];
 }
 
+function squareFrame() {
+  const stages = ["格栅", "沉砂池", "初沉池", "厌氧池", "缺氧池", "好氧池", "二沉池", "混凝池", "滤池", "消毒池", "出水"];
+  const nodes = stages.map((label, i) => node("S" + i, label, i * 260, 0, i ? i === stages.length - 1 ? "output" : "tank" : "input"));
+  const edges = stages.slice(1).map((_, i) => pipe("S" + i, "S" + (i + 1), 100));
+  edges.push(pipe("S5", "S4", 200, "inner"));
+  const line = { nodes, edges };
+  const viewport = { width: 1200, height: 800 };
+  const trains = { nodes: [node("in", "配水井", 0, 100, "input"), node("out", "出水渠", 2400, 100, "output")], edges: [] };
+  for (const [r, t] of [["A", 0], ["B", 1]]) {
+    ["缺氧池", "好氧池", "二沉池", "滤池", "消毒池", "清水池"].forEach((label, i) => {
+      trains.nodes.push(node(r + i, r + " " + label, 300 + i * 340, t * 200, "asm1"));
+      trains.edges.push(pipe(i ? r + (i - 1) : "in", r + i, 50));
+    });
+    trains.edges.push(pipe(r + 5, "out", 50));
+  }
+  return [frame(line, "十一级串联工艺", "原水依次流经十一座构筑物，好氧池向缺氧池内回流。按原有坐标绘制为一条长带。"),
+    frame(line, "不限画框：沿主轴展开", "关闭宽高比偏好（aspects: []）整理。卡片排成一行，图宽约为图高的五十倍。", { viewport }),
+    frame(line, "1:1 优先：蛇形折行", "默认偏好依次为 1:1、4:3、3:4、16:9、9:16。主链折成往返的几段，转弯处只经过一根管，内回流不增加交叉。",
+      { viewport, aspects: DEFAULT_ASPECTS, focus: ["S5-S4"] }),
+    frame(trains, "两条并行处理线", "两组六级处理线并联。不限画框时整理为细长的两行。", { viewport }),
+    frame(trains, "多车道折行：嵌套 U 形弯", "两条线同时折返。下一段整体旋转半周，外侧车道在弯道上仍走外侧，两组转弯管互不交叉。",
+      { viewport, aspects: DEFAULT_ASPECTS })];
+}
+
 export const scenes = [
   { id: "returns", name: "五池双回流", build: fiveTanks, unit: "m³/h",
     groups: { main: "主水线与排泥", inner: "混合液内回流", sludge: "污泥回流" } },
@@ -133,4 +158,5 @@ export const scenes = [
     groups: { main: "主水线", inner: "混合液内回流", sludge: "污泥回流" } },
   { id: "turns", name: "相邻管线避让", build: adjacentPipes, unit: "m³/h", groups: { feed: "配水管", drain: "集水管" } },
   { id: "warehouse", name: "仓储宽窄布局", build: warehouse, unit: "件/h", groups: { regional: "中心仓配送", delivery: "区域仓配送" } },
+  { id: "aspect", name: "方形画框优先", build: squareFrame, unit: "m³/h", groups: { main: "主水线", inner: "混合液内回流" } },
 ];

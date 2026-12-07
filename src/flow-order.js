@@ -147,10 +147,25 @@ export function orderBranches(components, authored) {
 export function recycleSides(components) {
   const sides = new Map();
   for (const { nodes, links, axis, direction } of components) {
-    const outgoing = new Map(nodes.map((n) => [n, []]));
-    for (const { source, target } of links) outgoing.get(source).push(target);
-    for (const { edge, source, target } of links) {
-      if ((target[axis] - source[axis]) * direction >= 0) continue;
+    const outgoing = new Map(nodes.map((n) => [n, []])), incident = new Map(nodes.map((n) => [n, []]));
+    for (const link of links) {
+      outgoing.get(link.source).push(link.target);
+      incident.get(link.source).push(link);
+      incident.get(link.target).push(link);
+    }
+    // Read the flow direction from the neighbouring pipes first. In a folded
+    // (serpentine) drawing every other band runs against the component's axis.
+    const local = ({ source, target }) => {
+      let sum = 0;
+      for (const other of [...incident.get(source), ...incident.get(target)]) {
+        if ((other.source === source && other.target === target) || (other.source === target && other.target === source)) continue;
+        sum += Math.sign(other.target[axis] - other.source[axis]);
+      }
+      return Math.sign(sum) || direction;
+    };
+    for (const link of links) {
+      const { edge, source, target } = link;
+      if ((target[axis] - source[axis]) * local(link) >= 0) continue;
       const seen = new Set([target]),
         pending = [target];
       while (pending.length && !seen.has(source)) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { arrangeFlowGraph, drawFlowGraph } from "./index.js";
+import { arrangeFlowGraph, aspectRank, DEFAULT_ASPECTS, drawFlowGraph, routingQuality } from "./index.js";
 
 const node = (id, x, y) => ({ id, type: "tank", position: { x, y }, data: { label: id } });
 const pipe = (id, source, target, from, to, flow_rate = 10) => ({
@@ -63,4 +63,68 @@ test("传质线按测量边框及同对水力带避让，反向水力带的两�
   assert.deepEqual([reverse.from, reverse.to], [forward.to, forward.from]);
   const result = drawFlowGraph(graph, { sizes, flowOf: e => e.id === "water" ? 100 : 10 });
   assert.equal(result.transfer.get("forward").from.y, 25.1);
+});
+
+const chain = (n, extra = []) => ({
+  nodes: Array.from({ length: n }, (_, i) => node("N" + i, i * 300, 0)),
+  edges: [...Array.from({ length: n - 1 }, (_, i) => pipe("N" + i + "-" + (i + 1), "N" + i, "N" + (i + 1))), ...extra],
+});
+const ratio = q => q.width / q.height;
+
+test("宽高比按 1:1、4:3、3:4、16:9、9:16 的顺序分档，超出范围的排在最后", () => {
+  assert.deepEqual([[1, 1], [4, 3], [3, 4], [16, 9], [9, 16], [10, 1], [1, 10]].map(([w, h]) => aspectRank(w, h).tier),
+    [0, 1, 2, 3, 4, 5, 5]);
+  assert.equal(aspectRank(1.1, 1).tier, 0);
+  assert.equal(aspectRank(10, 1, []).tier, 0);
+  assert.deepEqual(DEFAULT_ASPECTS, [1, 4 / 3, 3 / 4, 16 / 9, 9 / 16]);
+});
+
+test("长串联链整理时蛇形折行进入优先画框，aspects: [] 保持单行", () => {
+  for (const n of [8, 12, 16]) {
+    const graph = chain(n);
+    const flat = arrangeFlowGraph(graph, { aspects: [] });
+    assert.ok(ratio(routingQuality(flat.graph, flat.layout)) > 10);
+    const folded = arrangeFlowGraph(graph);
+    const q = routingQuality(folded.graph, folded.layout);
+    assert.ok(aspectRank(q.width, q.height).tier <= 2, n + " 节点比例 " + ratio(q));
+    assert.deepEqual([q.obstructions, q.crossings, q.overlaps], [0, 0, 0]);
+    // A reopened canvas draws exactly what the arrangement saved.
+    assert.deepEqual(drawFlowGraph(folded.graph).hydraulic, folded.hydraulic);
+  }
+});
+
+test("反向段里主管保持直线，内回流仍按回流绕行", () => {
+  const graph = chain(11, [pipe("back", "N5", "N4", undefined, undefined, 200)]);
+  const { graph: arranged, layout } = arrangeFlowGraph(graph);
+  const q = routingQuality(arranged, layout);
+  assert.ok(aspectRank(q.width, q.height).tier <= 1);
+  assert.equal(q.crossings, 0);
+  assert.ok(layout.recycles.has("back"));
+  assert.ok(!layout.recycles.has("N4-5"));
+});
+
+test("两条并行线以嵌套 U 形弯折返，不增加交叉", () => {
+  const nodes = [node("in", 0, 100), node("out", 2400, 100)], edges = [];
+  for (const [r, y] of [["A", 0], ["B", 200]]) for (let i = 0; i < 8; i++) {
+    nodes.push(node(r + i, 300 + i * 260, y));
+    edges.push(pipe(r + i + "-in", i ? r + (i - 1) : "in", r + i));
+    if (i === 7) edges.push(pipe(r + "-out", r + i, "out"));
+  }
+  const { graph: arranged, layout } = arrangeFlowGraph({ nodes, edges });
+  const q = routingQuality(arranged, layout);
+  assert.ok(aspectRank(q.width, q.height).tier <= 1, "比例 " + ratio(q));
+  assert.deepEqual([q.obstructions, q.crossings, q.overlaps], [0, 0, 0]);
+  const uTurns = arranged.edges.filter(e => e.sourceHandle?.split("-")[0] === e.targetHandle?.split("-")[0]);
+  assert.ok(uTurns.length >= 2 && uTurns.length % 2 === 0); // two lanes turn together at every fold
+});
+
+test("折行整体平移到手动固定的节点上，多个固定节点相对位置改变时不折行", () => {
+  const one = { ...chain(12), ui_state: { layout_hints: { N3: null } } };
+  const arranged = arrangeFlowGraph(one).graph;
+  assert.deepEqual(arranged.nodes[3].position, { x: 900, y: 0 });
+  const q = routingQuality(arranged, drawFlowGraph(arranged).layout);
+  assert.ok(aspectRank(q.width, q.height).tier <= 2);
+  const two = { ...chain(12), ui_state: { layout_hints: { N0: null, N11: null } } };
+  const kept = arrangeFlowGraph(two).graph;
+  assert.ok(ratio(routingQuality(kept, drawFlowGraph(kept).layout)) > 10);
 });

@@ -6,6 +6,7 @@ export { applyFlowLayout, flowLayout, proposalFlowLayout, unchangedLayoutReason 
 export { autoPortOffset, connectedPorts, labelSize, nodeSize, portInset } from "./src/flow-ports.js";
 export { routeHydraulicEdges, routingQuality } from "./src/flow-routing.js";
 export * from "./src/edge-geometry.js";
+export { aspectRank, DEFAULT_ASPECTS } from "./src/flow-aspect.js";
 
 const nodePair = edge => JSON.stringify([edge.source, edge.target].sort());
 
@@ -53,10 +54,14 @@ export function drawFlowGraph(graph, { sizes = { nodes: new Map(), labels: new M
   return { layout, hydraulic, transfer };
 }
 
-/** Run the host's explicit arrangement on a copy, then draw it as a reopened canvas. */
-export function arrangeFlowGraph(graph, { viewport, bindings, sizes, flowOf } = {}) {
+/**
+ * Run the host's explicit arrangement on a copy, then draw it as a reopened canvas.
+ * `aspects` lists the preferred frames (width / height) in order; pass `[]` to
+ * keep the drawing's own proportions.
+ */
+export function arrangeFlowGraph(graph, { viewport, bindings, sizes, flowOf, aspects } = {}) {
   const copy = structuredClone(graph);
-  const patch = proposalFlowLayout(copy, [{ kind: "arrange_layout", id: "graph" }], [], viewport, bindings);
+  const patch = proposalFlowLayout(copy, [{ kind: "arrange_layout", id: "graph" }], [], viewport, bindings, { aspects });
   applyFlowLayout(copy, patch);
   return { graph: copy, patch, ...drawFlowGraph(copy, { sizes, flowOf }) };
 }
