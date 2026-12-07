@@ -1,12 +1,13 @@
-import { applyFlowLayout, flowLayout, nodeSize, proposalFlowLayout } from "./src/flow-layout.js";
-import { routeHydraulicEdges } from "./src/flow-routing.js";
+import { applyFlowLayout, flowLayout, nodeSize, proposalFlowAlternatives, proposalFlowLayout } from "./src/flow-layout.js";
+import { routeHydraulicEdges, routingQuality } from "./src/flow-routing.js";
+import { aspectLabel, aspectRank, DEFAULT_ASPECTS } from "./src/flow-aspect.js";
 import { bandWidth, rectOf, transferRoute } from "./src/edge-geometry.js";
 
-export { applyFlowLayout, flowLayout, proposalFlowLayout, unchangedLayoutReason } from "./src/flow-layout.js";
+export { applyFlowLayout, flowLayout, proposalFlowAlternatives, proposalFlowLayout, unchangedLayoutReason } from "./src/flow-layout.js";
 export { autoPortOffset, connectedPorts, labelSize, nodeSize, portInset } from "./src/flow-ports.js";
 export { routeHydraulicEdges, routingQuality } from "./src/flow-routing.js";
 export * from "./src/edge-geometry.js";
-export { aspectRank, DEFAULT_ASPECTS } from "./src/flow-aspect.js";
+export { aspectLabel, aspectRank, DEFAULT_ASPECTS, normalizeAspects, parseAspect } from "./src/flow-aspect.js";
 
 const nodePair = edge => JSON.stringify([edge.source, edge.target].sort());
 
@@ -56,12 +57,39 @@ export function drawFlowGraph(graph, { sizes = { nodes: new Map(), labels: new M
 
 /**
  * Run the host's explicit arrangement on a copy, then draw it as a reopened canvas.
- * `aspects` lists the preferred frames (width / height) in order; pass `[]` to
- * keep the drawing's own proportions.
+ * `aspects` lists the preferred frames in order: numbers (width / height) or
+ * strings such as "16:9"; pass `[]` to keep the drawing's own proportions.
  */
 export function arrangeFlowGraph(graph, { viewport, bindings, sizes, flowOf, aspects } = {}) {
   const copy = structuredClone(graph);
   const patch = proposalFlowLayout(copy, [{ kind: "arrange_layout", id: "graph" }], [], viewport, bindings, { aspects });
   applyFlowLayout(copy, patch);
   return { graph: copy, patch, ...drawFlowGraph(copy, { sizes, flowOf }) };
+}
+
+/**
+ * Arrange once per frame so the user can pick one. Returns one entry per
+ * requested frame, in the order given:
+ * - `aspect` (the ratio), `label` ("16:9"), `ratio` (the drawing's actual width / height);
+ * - `matched`: the drawing falls within that frame's band (about ±15 %);
+ * - `sameAs`: index of an earlier entry with an identical drawing, or -1;
+ * - `graph`, `patch`, `layout`, `hydraulic`, `transfer` as from arrangeFlowGraph;
+ * - `quality`: routingQuality of the drawing (crossings, overlaps, obstructions, bends, width, height).
+ */
+export function arrangeFlowAlternatives(graph, { viewport, bindings, sizes, flowOf, aspects = DEFAULT_ASPECTS } = {}) {
+  const source = structuredClone(graph);
+  const labels = Array.from(aspects, aspectLabel);
+  const seen = new Map();
+  return proposalFlowAlternatives(source, viewport, bindings, aspects).map(({ aspect, patch }, i) => {
+    const copy = structuredClone(graph);
+    applyFlowLayout(copy, patch);
+    const drawing = drawFlowGraph(copy, { sizes, flowOf });
+    const quality = routingQuality(copy, drawing.layout, sizes);
+    const key = JSON.stringify(patch ?? null);
+    const sameAs = seen.get(key) ?? -1;
+    if (sameAs < 0) seen.set(key, i);
+    return { aspect, label: labels[i], ratio: quality.width / quality.height,
+      matched: aspectRank(quality.width, quality.height, [aspect]).tier === 0, sameAs,
+      graph: copy, patch, ...drawing, quality };
+  });
 }

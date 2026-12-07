@@ -148,7 +148,9 @@ function squareFrame() {
       { viewport, aspects: DEFAULT_ASPECTS, focus: ["S5-S4"] }),
     frame(trains, "两条并行处理线", "两组六级处理线并联。不限画框时整理为细长的两行。", { viewport }),
     frame(trains, "多车道折行：嵌套 U 形弯", "两条线同时折返。下一段整体旋转半周，外侧车道在弯道上仍走外侧，两组转弯管互不交叉。",
-      { viewport, aspects: DEFAULT_ASPECTS })];
+      { viewport, aspects: DEFAULT_ASPECTS }),
+    frame(trains, "用户指定 16:9", "改用 aspects: [\"16:9\"] 整理。同一组处理线换成更宽的折法，比例落在 16:9 档内，仍无交叉。",
+      { viewport, aspects: ["16:9"] })];
 }
 
 export const scenes = [

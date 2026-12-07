@@ -15,13 +15,46 @@ const gapAlong = axis => axis === "x" ? 144 : 80;
 const otherAxis = axis => axis === "x" ? "y" : "x";
 const extent = axis => axis === "x" ? "width" : "height";
 
+const FRAME = /^\s*(\d+(?:\.\d+)?)\s*[:/x×]\s*(\d+(?:\.\d+)?)\s*$/;
+
+/**
+ * Read one frame: a positive number (width / height), a string such as
+ * "16:9", "4/3" or "21x9", or `{ width, height }`. Throws on anything else.
+ */
+export function parseAspect(value) {
+  let ratio = value;
+  if (typeof value === "string") {
+    const match = FRAME.exec(value);
+    ratio = match ? Number(match[1]) / Number(match[2]) : NaN;
+  } else if (value && typeof value === "object") ratio = value.width / value.height;
+  if (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio <= 0)
+    throw new TypeError("Invalid aspect ratio: " + JSON.stringify(value));
+  return ratio;
+}
+/** Read a list of frames in preference order; `undefined` gives the defaults. */
+export function normalizeAspects(aspects = DEFAULT_ASPECTS) {
+  if (aspects === false || aspects === null) return [];
+  return Array.from(aspects, parseAspect);
+}
+/** Name a frame "w:h" when small whole numbers give it, else "r:1". */
+export function aspectLabel(value) {
+  if (typeof value === "string" && FRAME.test(value)) return value.replace(/\s+/g, "").replace(/[/x×]/, ":");
+  const ratio = parseAspect(value);
+  for (let h = 1; h <= 32; h++) {
+    const w = Math.round(ratio * h);
+    if (w > 0 && Math.abs(w / h - ratio) < 1e-9) return w + ":" + h;
+  }
+  return Number(ratio.toFixed(3)) + ":1";
+}
+
 /**
  * Rank a bounding box against the preferred frames. `tier` is the preference
  * index of the nearest frame, or `aspects.length` if no frame is close enough;
  * `distance` is the logarithmic deviation from that frame.
  */
 export function aspectRank(width, height, aspects = DEFAULT_ASPECTS) {
-  if (!aspects?.length || !(width > 0) || !(height > 0)) return { tier: 0, distance: 0, ratio: width / height };
+  aspects = normalizeAspects(aspects);
+  if (!aspects.length || !(width > 0) || !(height > 0)) return { tier: 0, distance: 0, ratio: width / height };
   const ratio = width / height, r = Math.log(ratio);
   let nearest = 0, distance = Infinity;
   aspects.forEach((a, i) => {

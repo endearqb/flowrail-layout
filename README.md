@@ -12,7 +12,7 @@ FlowRail 是一个零依赖的工艺流程图布局库。它按水流方向排�
 | [多支路回流](https://endearqb.github.io/flowrail-layout/#collectors) | 市政污水处理的两条并行主链各有混合液回流，两座二沉池还共用一座回流泵房。 |
 | [相邻管线避让](https://endearqb.github.io/flowrail-layout/#turns) | 四组并联滤池的配水管与集水管在三处固定设备之间重新选择通道。 |
 | [仓储宽窄布局](https://endearqb.github.io/flowrail-layout/#warehouse) | 对四个仓组、24 家门店分别按宽窄视口整理，比较中心四区和单向双列。 |
-| [方形画框优先](https://endearqb.github.io/flowrail-layout/#aspect) | 十一级串联工艺和两条并行处理线，从细长的单行折成接近 1:1 或 4:3 的往返段。 |
+| [方形画框优先](https://endearqb.github.io/flowrail-layout/#aspect) | 十一级串联工艺和两条并行处理线，从细长的单行折成接近 1:1 或 4:3 的往返段；最后一步改由用户指定 16:9。 |
 
 页面加载合成示例，直接调用本仓库的布局和布线入口。每一步的节点、路径及计数都在浏览器内生成，动画在两次计算结果之间插值。可在仓库根目录运行 `python3 -m http.server 8000` 后打开[本地演示](http://localhost:8000/)。
 
@@ -31,6 +31,8 @@ npm test
 | --- | --- |
 | `drawFlowGraph(graph, { sizes, flowOf })` | 按当前画布状态测算位置、端口和线形。模型画布与结果画布在打开和实测尺寸变化时使用这条路径。 |
 | `arrangeFlowGraph(graph, { viewport, bindings, sizes, flowOf, aspects })` | 在模型副本上执行一次「整理流程图」，再按重开画布的方式求几何。另外返回副本 `graph` 和稀疏布局补丁 `patch`。 |
+| `arrangeFlowAlternatives(graph, { viewport, bindings, sizes, flowOf, aspects })` | 按 `aspects` 中的每个画框各整理一次，供用户挑选。分层等前序步骤只算一次。每项含 `label`（如 `"16:9"`）、实际比例 `ratio`、是否落在该画框档内的 `matched`、与前面某项图形相同时的序号 `sameAs`（否则为 -1），以及与 `arrangeFlowGraph` 相同的 `graph`、`patch`、`layout`、`hydraulic`、`transfer` 和计数 `quality`。 |
+| `proposalFlowAlternatives(graph, viewport, bindings, aspects)` | 宿主版的备选入口，返回 `[{ aspect, patch }]`。 |
 | `proposalFlowLayout(graph, topology, changes, viewport, bindings, { aspects })` | 与宿主相同的提案入口。增量建图时传入**已完成本批拓扑编辑**的图和操作记录，如 `[{kind: "add_edge", id: "feed-mix"}]`。 |
 | `applyFlowLayout(graph, patch)` | 将补丁中的节点坐标、边端口原地应用到传入对象。`patch === undefined` 表示本次没有几何需要保存。 |
 
@@ -38,7 +40,8 @@ npm test
 
 - `viewport` 是画布可见区域的 CSS 像素宽高 `{ width, height }`。`bindings` 可直接使用项目的 `udm_workspace.bindings`，供整理候选估算 UDM 卡片高度。
 - `sizes` 是 `{ nodes: Map, labels: Map }`。按节点 ID 或边 ID 传入缩放前的边框盒 `{ width, height }`，缺项时按节点名称和流量文本估算。整理候选沿用宿主的尺寸估算，`sizes` 用于随后绘制。
-- `aspects` 是整理时偏好的画框宽高比（宽 / 高），按先后排优先级，默认为 `DEFAULT_ASPECTS`，即 `[1, 4/3, 3/4, 16/9, 9/16]`。传 `[]` 关闭，图保持分层结果的原有比例。只作用于显式整理，增量建图不会因此折行。`aspectRank(width, height, aspects)` 返回某个外接框落在第几档。
+- `aspects` 是整理时偏好的画框宽高比，按先后排优先级，默认为 `DEFAULT_ASPECTS`，即 `[1, 4/3, 3/4, 16/9, 9/16]`。每项可写成数字（宽 / 高）、`"16:9"`、`"4/3"`、`"21x9"` 或 `{ width, height }`，非法值抛出 `TypeError`。传 `[]` 关闭，图保持分层结果的原有比例。只作用于显式整理，增量建图不会因此折行。`aspectRank(width, height, aspects)` 返回某个外接框落在第几档，`parseAspect`、`aspectLabel` 读写单个画框。
+- 每档覆盖该比例上下约 15%（对数 ±ln(4/3)/2）。卡片大小固定时能折出的比例是离散的，某个画框可能够不到；此时选最接近的方案，`arrangeFlowAlternatives` 的 `matched` 为 `false`。冲突仍然优先：任何画框都不会换来更多遮挡、交叉或共线重叠，所以几项可能给出同一张图（见 `sameAs`）。
 - `flowOf(edge)` 默认为配置流量，画结果图时可传当前结果点的流量。它决定传质线所避让的水力带宽。整理候选选择主链时仍使用模型的 `data.flow_rate`。
 
 ```js

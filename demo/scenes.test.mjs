@@ -72,13 +72,15 @@ test("同一配送拓扑随宽窄视口分布到四区或同侧双列", () => {
 });
 
 test("方形画框场景：串联链与双线都折入优先画框且无冲突", () => {
-  const [, flat, square, wide, nested] = steps("aspect");
+  const [, flat, square, wide, nested, chosen] = steps("aspect");
   const ratio = f => f.quality.width / f.quality.height;
   assert.ok(ratio(flat) > 10 && ratio(wide) > 5);
   for (const f of [square, nested]) {
     assert.ok(ratio(f) >= 0.75 && ratio(f) <= 1.5, f.title + " " + ratio(f));
     assert.deepEqual([f.quality.crossings, f.quality.overlaps, f.quality.obstructions], [0, 0, 0]);
   }
+  assert.ok(ratio(chosen) >= 16 / 9 / 1.155 && ratio(chosen) <= 16 / 9 * 1.155, "16:9 得到 " + ratio(chosen));
+  assert.equal(chosen.quality.crossings, 0);
   const main = connection(square, "S4-S5");
   assert.equal(main.points.length, 2);
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { arrangeFlowGraph, aspectRank, DEFAULT_ASPECTS, drawFlowGraph, flowLayout, routingQuality } from "./index.js";
+import { arrangeFlowAlternatives, arrangeFlowGraph, aspectLabel, aspectRank, DEFAULT_ASPECTS, drawFlowGraph, flowLayout, normalizeAspects, parseAspect, routingQuality } from "./index.js";
 
 const node = (id, x, y) => ({ id, type: "tank", position: { x, y }, data: { label: id } });
 const pipe = (id, source, target, from, to, flow_rate = 10) => ({
@@ -158,4 +158,46 @@ test("flowLayout 的选项对象与旧的位置参数写法结果一致", () => 
   assert.equal(strip(flowLayout(graph, undefined, { authored, ranking: "arrange" })),
     strip(flowLayout(graph, undefined, authored, undefined, "arrange")));
   assert.equal(strip(flowLayout(graph)), strip(flowLayout(graph, undefined, {})));
+});
+
+test("宽高比可写成数字、\"16:9\"、\"4/3\"、\"21x9\" 或 { width, height }，非法值报错", () => {
+  assert.deepEqual(["16:9", "4/3", "21x9", { width: 3, height: 4 }, 2].map(parseAspect), [16 / 9, 4 / 3, 21 / 9, 3 / 4, 2]);
+  for (const bad of ["16-9", 0, -1, "a:b", NaN, {}]) assert.throws(() => parseAspect(bad), TypeError);
+  assert.deepEqual([4 / 3, "21x9", 9 / 16, 1].map(aspectLabel), ["4:3", "21:9", "9:16", "1:1"]);
+  assert.deepEqual(normalizeAspects(), [...DEFAULT_ASPECTS]);
+  assert.equal(aspectRank(16, 9, ["16:9"]).tier, 0);
+});
+
+test("用户指定单个画框时整理朝它折行", () => {
+  const nodes = [node("in", 0, 100), node("out", 2400, 100)], edges = [];
+  for (const [r, y] of [["A", 0], ["B", 200]]) for (let i = 0; i < 6; i++) {
+    nodes.push(node(r + i, 300 + i * 340, y));
+    edges.push(pipe(r + i + "-in", i ? r + (i - 1) : "in", r + i));
+    if (i === 5) edges.push(pipe(r + "-out", r + i, "out"));
+  }
+  for (const frame of ["16:9", "3:4"]) {
+    const { graph, layout } = arrangeFlowGraph({ nodes, edges }, { aspects: [frame] });
+    const q = routingQuality(graph, layout);
+    assert.equal(aspectRank(q.width, q.height, [frame]).tier, 0, frame + " 得到 " + ratio(q));
+    assert.equal(q.crossings, 0);
+  }
+});
+
+test("备选方案按请求顺序每个画框一项，与单独按该画框整理的结果一致", () => {
+  const graph = chain(11, [pipe("back", "N5", "N4", undefined, undefined, 200)]);
+  const frames = ["1:1", "4:3", "3:4", "16:9", "9:16"];
+  const alternatives = arrangeFlowAlternatives(graph, { aspects: frames });
+  assert.deepEqual(alternatives.map(a => a.label), frames);
+  for (const [i, a] of alternatives.entries()) {
+    const single = arrangeFlowGraph(graph, { aspects: [frames[i]] });
+    assert.deepEqual(a.graph, single.graph, frames[i]);
+    assert.deepEqual([...a.hydraulic], [...single.hydraulic]);
+    assert.equal(a.matched, aspectRank(a.quality.width, a.quality.height, [frames[i]]).tier === 0);
+    assert.ok(a.sameAs < i);
+    if (a.sameAs >= 0) assert.deepEqual(a.graph, alternatives[a.sameAs].graph);
+  }
+  assert.ok(alternatives.some(a => a.matched));
+  // Entries that are not marked as duplicates are all different drawings.
+  const firsts = alternatives.filter(a => a.sameAs < 0).map(a => JSON.stringify(a.patch ?? null));
+  assert.equal(new Set(firsts).size, firsts.length);
 });

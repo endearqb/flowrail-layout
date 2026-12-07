@@ -3,7 +3,7 @@ import { routingQuality } from "./flow-routing.js";
 import { placeRanks, rankBranches, rankProcess, stageSpread } from "./flow-layers.js";
 import { distributionPlans, foldDistribution } from "./flow-compact.js";
 import { orderBranches, processComponents, recycleSides, returnTrains } from "./flow-order.js";
-import { aspectRank, boundsOf, DEFAULT_ASPECTS, foldLayouts } from "./flow-aspect.js";
+import { aspectRank, boundsOf, DEFAULT_ASPECTS, foldLayouts, normalizeAspects } from "./flow-aspect.js";
 import { anyBetter, anyWorse, compareBy, conflictOrder, larger, smaller } from "./flow-score.js";
 export { autoPortOffset, connectedPorts, labelSize, nodeSize, portInset } from "./flow-ports.js";
 
@@ -477,6 +477,29 @@ function growthScope(graph, topology) {
 // Freeze the host's proposed positions and ports together with its reviewed edits.
 // Only the sparse patch is included in the approval receipt.
 export function proposalFlowLayout(graph, topology, changes, viewport, bindings, { aspects = DEFAULT_ASPECTS } = {}) {
+  const frames = normalizeAspects(aspects);
+  const proposal = prepareProposal(graph, topology, changes, viewport, bindings);
+  if (!proposal) return;
+  const { base, selected, sizes, arrange } = proposal;
+  return finishProposal(proposal, arrange && frames.length ? aspectPatch(base, selected, frames, sizes) : selected);
+}
+
+/**
+ * One explicit arrangement per frame, for a host that lets the user choose.
+ * The layered stages run once; only the fold into each frame differs, and the
+ * routed scores are shared. Each entry is `{ aspect, patch }`; `patch` is
+ * relative to `graph`, like proposalFlowLayout's result.
+ */
+export function proposalFlowAlternatives(graph, viewport, bindings, aspects = DEFAULT_ASPECTS) {
+  const frames = normalizeAspects(aspects);
+  const proposal = prepareProposal(graph, [{ kind: "arrange_layout", id: "graph" }], [], viewport, bindings);
+  return frames.map(aspect => ({ aspect,
+    patch: finishProposal(proposal, aspectPatch(proposal.base, proposal.selected, [aspect], proposal.sizes)) }));
+}
+
+// Every stage before the aspect fold: scope, layered placement, distribution
+// folds, process trains and side feeds.
+function prepareProposal(graph, topology, changes, viewport, bindings) {
   const arrange = topology.some(op => op.kind === "arrange_layout");
   const spatial = arrange || topology.some(op => ["add_node", "move_node", "add_edge", "reconnect_edge", "delete_edge", "delete_node", "rename_node"].includes(op.kind));
   if (!spatial && !changes.some(op => op.field === "flow_rate" || op.field === "volume")) return;
@@ -500,10 +523,15 @@ export function proposalFlowLayout(graph, topology, changes, viewport, bindings,
     standardPatch(base, layout, scope, authored, edited);
   if (layout.tryProcess) selected = processPatch(base, selected, ranking, authored, edited, scope, viewport, sizes);
   if (ranking && layout.corridors.size) selected = placeSideFeeds(base, selected, layout.corridors, authored, scope, sizes);
-  if (arrange && aspects?.length) selected = aspectPatch(base, selected, aspects, sizes);
+  return { graph, base, returnPorts, scope, sizes, selected, arrange };
+}
+
+// Express the chosen patch against the caller's graph.
+function finishProposal({ graph, base, returnPorts, scope }, selected) {
   if (!returnPorts) return selected;
-  applyFlowLayout(base, selected);
-  return savedGeometryPatch(graph, base, scope);
+  const result = copyGeometry(base);
+  applyFlowLayout(result, selected);
+  return savedGeometryPatch(graph, result, scope);
 }
 
 // An explicit arrangement prefers the frames in `aspects`, in order. Fold the
