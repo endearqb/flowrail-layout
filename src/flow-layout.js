@@ -1,9 +1,10 @@
-import { autoPort, automatic, autoPortOffset, connectedPorts, faceOf, labelSize, nodeSize, portInset } from "./flow-ports.js";
+import { autoPort, automatic, compareIds, autoPortOffset, connectedPorts, faceOf, labelSize, nodeSize, portInset } from "./flow-ports.js";
 import { routingQuality } from "./flow-routing.js";
 import { placeRanks, rankBranches, rankProcess, stageSpread } from "./flow-layers.js";
 import { distributionPlans, foldDistribution } from "./flow-compact.js";
 import { orderBranches, processComponents, recycleSides, returnTrains } from "./flow-order.js";
 import { aspectRank, boundsOf, DEFAULT_ASPECTS, foldLayouts } from "./flow-aspect.js";
+import { anyBetter, anyWorse, compareBy, conflictOrder, larger, smaller } from "./flow-score.js";
 export { autoPortOffset, connectedPorts, labelSize, nodeSize, portInset } from "./flow-ports.js";
 
 // All lengths are unzoomed border-box pixels, including labels.
@@ -79,12 +80,29 @@ function spread(boxes, links, axis) {
     const rule = links.get(prev)?.get(n);
     if ((rule?.axis ?? axisBetween(n, prev)) !== axis) return;
     if (!rule) {
-      const cross = otherAxis(axis);
       const [first, second] = n[cross] < prev[cross] ? [n, prev] : [prev, n];
       const clearance = Math.max(BRANCH, first.after[cross] + second.before[cross] + 8);
       if (second[cross] - first[cross] >= first[extent(cross)] + clearance) return;
     }
     return prev[extent(axis)] + Math.max(rule?.gap ?? BRANCH, prev.after[axis] + n.before[axis] + 8);
+  }
+  // Without a link rule, two cards interact only when their cross distance is
+  // below the largest card plus the largest clearance. Look up those by binary
+  // search, and add the linked cards. The sweeps take a max or a min over the
+  // candidates, so a smaller candidate set gives exactly the same positions.
+  const cross = otherAxis(axis), breadth = extent(cross);
+  const reach = Math.max(0, ...boxes.map(n => n[breadth])) + Math.max(BRANCH,
+    Math.max(0, ...boxes.map(n => n.after[cross])) + Math.max(0, ...boxes.map(n => n.before[cross])) + 8);
+  const across = [...boxes].sort((a, b) => a[cross] - b[cross]);
+  const near = new Map();
+  function nearby(n) {
+    if (near.has(n)) return near.get(n);
+    let lo = 0, hi = across.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (across[mid][cross] <= n[cross] - reach) lo = mid + 1; else hi = mid; }
+    const found = new Set(links.get(n)?.keys());
+    for (let i = lo; i < across.length && across[i][cross] < n[cross] + reach; i++) found.add(across[i]);
+    near.set(n, found);
+    return found;
   }
   // Reserve space on the near side of a fixed card too. A forward-only sweep
   // would push the following card, which a drag or a group move just pinned.
@@ -93,9 +111,10 @@ function spread(boxes, links, axis) {
     const bounded = new Map();
     for (const [hint, group] of [...rows].reverse()) {
       let bound = group.some(n => n.locked) ? hint : Infinity;
-      for (const n of group) for (const [next, at] of bounded) {
+      for (const n of group) for (const next of nearby(n)) {
+        if (!bounded.has(next)) continue;
         const gap = separation(n, next);
-        if (gap !== undefined) bound = Math.min(bound, at - gap - n.shift[axis]);
+        if (gap !== undefined) bound = Math.min(bound, bounded.get(next) - gap - n.shift[axis]);
       }
       if (Number.isFinite(bound)) {
         ceilings.set(hint, bound);
@@ -103,21 +122,22 @@ function spread(boxes, links, axis) {
       }
     }
   }
-  const placed = [];
+  const placed = new Set();
   let last = -Infinity;
   for (const [hint, group] of rows) {
     // Stretching one row must not collapse two distinct author hints into one.
     let position = Math.max(last + 1, hint);
     for (const n of group) {
       if (n.locked) continue;
-      for (const prev of placed) {
+      for (const prev of nearby(n)) {
+        if (!placed.has(prev)) continue;
         const gap = separation(prev, n);
         if (gap !== undefined) position = Math.max(position, prev.placed[axis] + gap - n.shift[axis]);
       }
     }
     position = Math.min(position, ceilings.get(hint) ?? Infinity);
     for (const n of group) if (!n.locked) n.placed[axis] = position + n.shift[axis];
-    placed.push(...group);
+    for (const n of group) placed.add(n);
     last = position;
   }
 }
@@ -182,7 +202,17 @@ function remainingBranches(component, ranking, existingTrain, corridors) {
   });
 }
 
-export function flowLayout(graph, sizes = { nodes: new Map(), labels: new Map() }, authoredNodes = new Set(), editedNodes = authoredNodes, ranking, processLanes = false) {
+/**
+ * Place cards and choose automatic ports. `options`:
+ * - `authored`: Set of node IDs this pass may move (default none).
+ * - `edited`: Set of node IDs the author just added or moved (default `authored`).
+ * - `ranking`: `"arrange"`, `"automatic"` or undefined (draw only).
+ * - `lanes`: process-lane style for multi-inlet trains, or false.
+ * The former positional form `flowLayout(graph, sizes, authored, edited, ranking, lanes)` still works.
+ */
+export function flowLayout(graph, sizes = { nodes: new Map(), labels: new Map() }, options = {}, ...positional) {
+  const { authored: authoredNodes = new Set(), edited: editedNodes = authoredNodes, ranking, lanes: processLanes = false } =
+    options instanceof Set ? { authored: options, edited: positional[0], ranking: positional[1], lanes: positional[2] } : options;
   const positions = new Map(), routes = new Map(), portsByNode = new Map();
   const hydraulic = graph.edges.filter(e => e.data?.kind !== "transfer");
   const managed = new Set(authoredNodes);
@@ -313,12 +343,15 @@ export function flowLayout(graph, sizes = { nodes: new Map(), labels: new Map() 
       if (peer) ports.push({ end, fixed: true, handle: id, face, peer, box: byId.get(edge[end]), edge, cross: ports[0].cross });
     }
   }
+  // Order a face by the peers' centres, so a tall or wide peer does not swap
+  // past its neighbour. Take them before port bands enlarge any card below.
+  const centres = new Map(boxes.map(n => [n, { x: n.x + n.width / 2, y: n.y + n.height / 2 }]));
   for (const ports of faces.values()) {
     const { cross, box } = ports[0];
     const size = extent(cross);
     if (!portsByNode.has(box.id)) portsByNode.set(box.id, { width: 0, height: 0, offsets: new Map() });
     const faceSize = portsByNode.get(box.id);
-    ports.sort((a, b) => a.peer[cross] - b.peer[cross] || a.edge.id.localeCompare(b.edge.id));
+    ports.sort((a, b) => centres.get(a.peer)[cross] - centres.get(b.peer)[cross] || compareIds(a.edge.id, b.edge.id));
     // Flow labels sit on the straight leaving their source. Size a split for
     // adjacent labels even when its branches end at different tanks.
     const lastByPeer = new Map();
@@ -451,7 +484,7 @@ export function proposalFlowLayout(graph, topology, changes, viewport, bindings,
   const scope = arrange ? undefined : growthScope(graph, topology);
   const authored = arrange ? new Set(graph.nodes.filter(n => graph.ui_state?.layout_hints?.[n.id] !== null).map(n => n.id)) : scope?.nodes ?? edited;
   const ranking = arrange ? "arrange" : scope?.nodes.size || scope?.edges.size ? "automatic" : undefined;
-  const layout = flowLayout(graph, undefined, authored, edited, ranking);
+  const layout = flowLayout(graph, undefined, { authored, edited, ranking });
   // Score neighbouring branches with both established return corridors in
   // place, even when a generic whole-graph layout would keep the old ports.
   const returnPorts = ranking && layout.corridors.size ? layoutPatch(graph, {
@@ -460,11 +493,14 @@ export function proposalFlowLayout(graph, topology, changes, viewport, bindings,
   const base = returnPorts ? copyGeometry(graph) : graph;
   applyFlowLayout(base, returnPorts);
   const distribution = viewport && ranking ? distributionPlans(graph, scope) : [];
-  let selected = distribution.length ? viewportPatch(base, layout, distribution, viewport, bindings, scope, authored) :
+  // One size table per proposal: every stage measures the same cards, and the
+  // routed score of a geometry is cached on it (see `scorer`).
+  const sizes = proposedSizes(graph, bindings);
+  let selected = distribution.length ? viewportPatch(base, layout, distribution, viewport, sizes, scope, authored) :
     standardPatch(base, layout, scope, authored, edited);
-  if (layout.tryProcess) selected = processPatch(base, selected, ranking, authored, edited, scope, viewport, bindings);
-  if (ranking && layout.corridors.size) selected = placeSideFeeds(base, selected, layout.corridors, authored, scope, bindings);
-  if (arrange && aspects?.length) selected = aspectPatch(base, selected, aspects, bindings);
+  if (layout.tryProcess) selected = processPatch(base, selected, ranking, authored, edited, scope, viewport, sizes);
+  if (ranking && layout.corridors.size) selected = placeSideFeeds(base, selected, layout.corridors, authored, scope, sizes);
+  if (arrange && aspects?.length) selected = aspectPatch(base, selected, aspects, sizes);
   if (!returnPorts) return selected;
   applyFlowLayout(base, selected);
   return savedGeometryPatch(graph, base, scope);
@@ -475,17 +511,12 @@ export function proposalFlowLayout(graph, topology, changes, viewport, bindings,
 // candidate. Conflicts still decide first: a fold may not add obstructions,
 // crossings or shared runs. Among equally clean drawings the nearer preferred
 // frame wins, then fewer bends, then the drawing already selected.
-function aspectPatch(graph, selected, aspects, bindings) {
-  const sizes = proposedSizes(graph, bindings);
+function aspectPatch(graph, selected, aspects, sizes) {
   const base = copyGeometry(graph);
   applyFlowLayout(base, selected);
   const locked = base.nodes.filter(n => base.ui_state?.layout_hints?.[n.id] === null);
-  function score(g) {
-    const q = routingQuality(g, flowLayout(g, sizes), sizes);
-    return { ...q, ...aspectRank(q.width, q.height, aspects) };
-  }
-  const compare = (q, b) => q.obstructions - b.obstructions || q.crossings - b.crossings || q.overlaps - b.overlaps ||
-    q.tier - b.tier || (Math.abs(q.distance - b.distance) > 0.02 ? q.distance - b.distance : 0) || q.bends - b.bends;
+  const score = scorer(sizes, q => ({ ...q, ...aspectRank(q.width, q.height, aspects) }));
+  const compare = compareBy("obstructions", "crossings", "overlaps", "tier", smaller("distance", 0.02), "bends");
   let best = base, quality = score(base);
   // Route only the folds whose card box is closest to a preferred frame.
   const candidates = foldLayouts(base, sizes).map(c => {
@@ -511,11 +542,7 @@ function aspectPatch(graph, selected, aspects, bindings) {
       if (automatic(e.sourceHandle)) e.sourceHandle = face && face + "-aw-auto-1-1";
       if (automatic(e.targetHandle)) e.targetHandle = face && face + "-aw-auto-1-1";
     }
-    for (let i = 0; i < 4; i++) {
-      const settled = layoutPatch(copy, flowLayout(copy, sizes));
-      if (!settled) break;
-      applyFlowLayout(copy, settled);
-    }
+    settle(copy, sizes);
     const q = score(copy);
     if (compare(q, quality) < 0) { best = copy; quality = q; }
   }
@@ -525,17 +552,16 @@ function aspectPatch(graph, selected, aspects, bindings) {
 // A side feed entering the middle of a preserved train can cross its return
 // rail even when the feed card is clear. Try both faces against the actual
 // routing, changing only that source and the slots incident to its connection.
-function placeSideFeeds(graph, selected, corridors, writable, scope, bindings) {
+function placeSideFeeds(graph, selected, corridors, writable, scope, sizes) {
   const axes = new Map();
   for (const {row, axis} of corridors.values()) for (const id of row.slice(1, -1)) axes.set(id, axis);
   const water = graph.edges.filter(e => e.data?.kind !== "transfer");
   const upstream = new Set(water.map(e => e.target)), outlets = Map.groupBy(water, e => e.source);
   const feeds = water.filter(e => axes.has(e.target) && writable.has(e.source) && !upstream.has(e.source) && outlets.get(e.source).length === 1);
   if (!feeds.length) return selected;
-  const sizes = proposedSizes(graph, bindings);
   let best = copyGeometry(graph);
   applyFlowLayout(best, selected);
-  const score = g => routingQuality(g, flowLayout(g, sizes), sizes);
+  const score = scorer(sizes);
   let quality = score(best), changed = false;
   for (const feed of feeds) {
     if (!quality.obstructions && !quality.crossings && !quality.overlaps) break;
@@ -558,9 +584,8 @@ function placeSideFeeds(graph, selected, corridors, writable, scope, bindings) {
       if (automatic(edge.targetHandle)) edge.targetHandle = to + "-aw-auto-1-1";
       applyFlowLayout(trial, layoutPatch(trial, flowLayout(trial, sizes), {nodes: new Set([source.id]), edges: incident}));
       const q = score(trial);
-      if (q.obstructions > quality.obstructions || q.overlaps > quality.overlaps || q.crossings > quality.crossings) continue;
-      if (q.obstructions < quality.obstructions || q.overlaps < quality.overlaps || q.crossings < quality.crossings ||
-          (best !== base && q.bends < quality.bends)) {
+      if (anyWorse(q, quality)) continue;
+      if (anyBetter(q, quality) || (best !== base && q.bends < quality.bends)) {
         best = trial; quality = q; changed = true;
       }
     }
@@ -568,9 +593,8 @@ function placeSideFeeds(graph, selected, corridors, writable, scope, bindings) {
   return changed ? savedGeometryPatch(graph, best, scope) : selected;
 }
 
-function processPatch(graph, selected, ranking, writable, edited, scope, viewport, bindings) {
-  const sizes = proposedSizes(graph, bindings);
-  const first = flowLayout(graph, sizes, writable, edited, ranking, "lanes");
+function processPatch(graph, selected, ranking, writable, edited, scope, viewport, sizes) {
+  const first = flowLayout(graph, sizes, { authored: writable, edited, ranking, lanes: "lanes" });
   const members = new Set(first.plans.filter(p => p.lanes).flatMap(p => p.rows.flat().map(n => n.id)));
   if (!members.size) return selected;
   const trainScope = {
@@ -581,30 +605,20 @@ function processPatch(graph, selected, ranking, writable, edited, scope, viewpor
   if (selected) applyFlowLayout(base, {
     nodes: selected.nodes.filter(n => !members.has(n.id)), edges: selected.edges.filter(e => !trainScope.edges.has(e.id)),
   });
-  function score(g) {
-    const q = routingQuality(g, flowLayout(g, sizes), sizes);
-    const fit = viewport ? Math.min(viewport.width / q.width, viewport.height / q.height) : 1;
-    return { ...q, fit };
-  }
+  const score = scorer(sizes, fitIn(viewport));
+  // If the old drawing can be improved safely, prefer a candidate that fits
+  // at React Flow's minimum zoom before comparing its remaining crossings.
+  const compare = compareBy("obstructions", "overlaps", (q, b) => Number(b.fit >= 0.1) - Number(q.fit >= 0.1),
+    "crossings", "bends", (q, b) => q.fit > b.fit * 1.005 ? -1 : 0);
   let best = base, quality = score(base);
   const baseline = quality;
   function consider(patch) {
     if (!patch) return;
     const copy = copyGeometry(best);
     applyFlowLayout(copy, patch);
-    // Save the positions and automatic slots that a reopened canvas uses.
-    for (let i = 0; i < 4; i++) {
-      const settled = layoutPatch(copy, flowLayout(copy, sizes), trainScope);
-      if (!settled) break;
-      applyFlowLayout(copy, settled);
-    }
+    settle(copy, sizes, trainScope);
     const q = score(copy);
-    if (q.obstructions > baseline.obstructions || q.crossings > baseline.crossings || q.overlaps > baseline.overlaps) return;
-    // If the old drawing can be improved safely, prefer a candidate that fits
-    // at React Flow's minimum zoom before comparing its remaining crossings.
-    const order = q.obstructions - quality.obstructions || q.overlaps - quality.overlaps ||
-      Number(quality.fit >= 0.1) - Number(q.fit >= 0.1) || q.crossings - quality.crossings || q.bends - quality.bends;
-    if (order < 0 || (!order && q.fit > quality.fit * 1.005)) { best = copy; quality = q; }
+    if (!anyWorse(q, baseline) && compare(q, quality) < 0) { best = copy; quality = q; }
   }
   if (selected) consider(selected);
   const styles = ["lanes", "stages", ...(viewport ? ["transpose"] : []), "aligned", "standard"];
@@ -615,8 +629,9 @@ function processPatch(graph, selected, ranking, writable, edited, scope, viewpor
     const mode = pass ? "arrange" : ranking;
     for (const style of styles) {
       let trial;
-      if (style === "aligned" || style === "standard") trial = flowLayout(input, undefined, writable, edited, style === "standard" ? mode : undefined);
-      else trial = !pass && style === "lanes" ? first : flowLayout(input, sizes, writable, edited, mode, style);
+      if (style === "aligned" || style === "standard")
+        trial = flowLayout(input, undefined, { authored: writable, edited, ranking: style === "standard" ? mode : undefined });
+      else trial = !pass && style === "lanes" ? first : flowLayout(input, sizes, { authored: writable, edited, ranking: mode, lanes: style });
       consider(layoutPatch(best, trial, trainScope));
     }
     if (input === best) break;
@@ -640,15 +655,13 @@ function standardPatch(graph, layout, scope, authored, edited) {
   function improves(candidate) {
     const copy = copyGeometry(graph);
     applyFlowLayout(copy, candidate);
-    const opened = flowLayout(copy), score = routingQuality(copy, opened);
-    if (score.obstructions !== baseline.obstructions) return score.obstructions < baseline.obstructions;
-    if (score.crossings > baseline.crossings || score.overlaps > baseline.overlaps) return false;
-    if (score.crossings < baseline.crossings || score.overlaps < baseline.overlaps) return true;
-    if (score.bends !== baseline.bends) return score.bends < baseline.bends;
-    return stageSpread(layout.plans, copy, opened.positions) < spread - 0.5;
+    const opened = flowLayout(copy);
+    // In an equally readable drawing prefer aligning members of each stage.
+    const aligns = () => stageSpread(layout.plans, copy, opened.positions) < spread - 0.5 ? -1 : 0;
+    return compareBy(conflictOrder, "bends", aligns)(routingQuality(copy, opened), baseline) < 0;
   }
   if (improves(patch)) return patch;
-  const aligned = layoutPatch(graph, flowLayout(graph, undefined, authored, edited), scope);
+  const aligned = layoutPatch(graph, flowLayout(graph, undefined, { authored, edited }), scope);
   if (aligned && improves(aligned)) return aligned;
   // Freeze automatic ports/clearances already on screen without moving a good drawing.
   return layoutPatch(graph, current, scope);
@@ -656,6 +669,32 @@ function standardPatch(graph, layout, scope, authored, edited) {
 
 function copyGeometry(graph) {
   return { ...graph, nodes: graph.nodes.map(n => ({ ...n })), edges: graph.edges.map(e => ({ ...e })) };
+}
+
+// Route a candidate as a reopened canvas draws it; `measure` adds a stage's own fields.
+// Stages often meet the same geometry again (the drawing they started from, a
+// settled candidate equal to an earlier one). Within one proposal the graphs
+// share nodes, edges, data and hints and differ only in positions and handles,
+// so the routed quality is cached per size table under exactly those.
+const scores = new WeakMap();
+function scorer(sizes, measure = q => q) {
+  if (!scores.has(sizes)) scores.set(sizes, new Map());
+  const cache = scores.get(sizes);
+  return g => {
+    const key = JSON.stringify([g.nodes.map(n => [n.position.x, n.position.y]), g.edges.map(e => [e.sourceHandle, e.targetHandle])]);
+    if (!cache.has(key)) cache.set(key, routingQuality(g, flowLayout(g, sizes), sizes));
+    return measure(cache.get(key));
+  };
+}
+const fitIn = viewport => q => ({ ...q, fit: viewport ? Math.min(viewport.width / q.width, viewport.height / q.height) : 1 });
+
+// Save the positions and automatic slots that a reopened canvas uses.
+function settle(copy, sizes, scope) {
+  for (let i = 0; i < 4; i++) {
+    const settled = layoutPatch(copy, flowLayout(copy, sizes), scope);
+    if (!settled) break;
+    applyFlowLayout(copy, settled);
+  }
 }
 
 function proposedSizes(graph, bindings) {
@@ -675,31 +714,20 @@ export function unchangedLayoutReason(graph, bindings) {
   if (fixed === graph.nodes.length) return "保留当前布局。所有节点的位置均已手动固定，现有端口也无需调整。";
   const ports = water.reduce((sum, e) => sum + Number(!automatic(e.sourceHandle)) + Number(!automatic(e.targetHandle)), 0);
   const constraints = [fixed && fixed + " 个手动位置", ports && ports + " 个手选端口"].filter(Boolean);
-  const sizes = proposedSizes(graph, bindings);
-  const quality = routingQuality(graph, flowLayout(graph, sizes), sizes);
+  const quality = scorer(proposedSizes(graph, bindings))(graph);
   const conflicts = [quality.obstructions && "遮挡", quality.crossings && "交叉", quality.overlaps && "共线重叠"].filter(Boolean);
   const reason = conflicts.length ? "试排未找到能继续改善" + conflicts.join("、") + "的方案。" : "现有管线已错开，试排没有进一步改善。";
   return "保留当前布局。" + reason + (constraints.length ? "已保留 " + constraints.join("和") + "。" : "");
 }
-function viewportPatch(graph, layered, plans, viewport, bindings, scope, writable) {
-  const sizes = proposedSizes(graph, bindings);
-  function score(candidate) {
-    const q = routingQuality(candidate, flowLayout(candidate, sizes), sizes);
-    return { ...q, fit: Math.min(viewport.width / q.width, viewport.height / q.height) };
-  }
-  function better(next, best) {
-    if (next.obstructions !== best.obstructions) return next.obstructions < best.obstructions;
-    if (next.crossings > best.crossings || next.overlaps > best.overlaps) return false;
-    if (next.crossings < best.crossings || next.overlaps < best.overlaps) return true;
-    if (Math.abs(next.fit - best.fit) > Math.max(next.fit, best.fit) * 0.005) return next.fit > best.fit;
-    return next.bends < best.bends;
-  }
+function viewportPatch(graph, layered, plans, viewport, sizes, scope, writable) {
+  const score = scorer(sizes, fitIn(viewport));
+  const compare = compareBy(conflictOrder, larger("fit", 0.005), "bends");
   let best = score(graph), selected;
   const layeredPatch = layoutPatch(graph, layered, scope);
   function consider(copy, patch) {
     if (!patch) return;
     const next = score(copy);
-    if (better(next, best)) { best = next; selected = patch; }
+    if (compare(next, best) < 0) { best = next; selected = patch; }
   }
   const base = copyGeometry(graph);
   applyFlowLayout(base, layeredPatch);

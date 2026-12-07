@@ -1,4 +1,4 @@
-import { connectedPorts, labelSize, nodeSize, portInset } from "./flow-ports.js";
+import { compareIds, connectedPorts, labelSize, nodeSize, portInset } from "./flow-ports.js";
 
 // Geometry is in flow coordinates, before the viewport transform. Keep room for
 // the widest hydraulic band and its arrow even when a result changes the flow.
@@ -105,15 +105,40 @@ function separateTracks(pipes, boxes) {
   }
   return runs;
 }
-function trackCost(s, used) {
-  let cost = 0;
-  for (const t of used) {
-    if (s.h === t.h) {
-      if (Math.abs(s.line - t.line) < PAD) cost += Math.max(0, extent(s.lo, s.hi, t.lo, t.hi)) * 64;
-    } else if (intersect(s, t)) cost += 55;
+// Segments already routed. Each orientation is kept sorted by its line, so a
+// candidate finds its near-parallel runs and the perpendicular runs it may cut
+// by binary search instead of a scan. The matching costs are added in routing
+// order, which keeps the floating-point sum identical to a plain scan.
+class Tracks {
+  constructor() { this.all = []; this.byLine = new Map([[true, []], [false, []]]); }
+  add(s) {
+    const list = this.byLine.get(s.h), entry = { s, order: this.all.length };
+    list.splice(lowerBound(list, s.line), 0, entry);
+    this.all.push(s);
   }
-  return cost;
+  cost(s) {
+    const found = [];
+    const parallel = this.byLine.get(s.h);
+    for (let i = lowerBound(parallel, s.line - PAD); i < parallel.length && parallel[i].s.line < s.line + PAD; i++) {
+      const { s: t, order } = parallel[i];
+      if (Math.abs(s.line - t.line) < PAD) found.push([order, Math.max(0, extent(s.lo, s.hi, t.lo, t.hi)) * 64]);
+    }
+    const across = this.byLine.get(!s.h);
+    for (let i = lowerBound(across, s.lo); i < across.length && across[i].s.line <= s.hi; i++) {
+      const { s: t, order } = across[i];
+      if (intersect(s, t)) found.push([order, 55]);
+    }
+    let cost = 0;
+    for (const [, value] of found.sort((a, b) => a[0] - b[0])) cost += value;
+    return cost;
+  }
 }
+function lowerBound(list, line) {
+  let lo = 0, hi = list.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid].s.line < line) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+const trackCost = (s, used) => used.cost(s);
 
 // A local 2×2 compares two source slots and their two destination slots.
 // If A turns first, its transverse segment can cut B's departure, and B's
@@ -135,7 +160,7 @@ function planDepartures(pipes) {
   const cuts = (a, b) => Number(between(b.start, a.start, a.end)) + Number(between(a.end, b.start, b.end));
   for (const fan of wings.values()) {
     if (fan.length < 2 || fan.every(p => p.pipe.edge.target === fan[0].pipe.edge.target)) continue;
-    fan.sort((a, b) => Math.abs(b.end - b.start) - Math.abs(a.end - a.start) || a.pipe.edge.id.localeCompare(b.pipe.edge.id));
+    fan.sort((a, b) => Math.abs(b.end - b.start) - Math.abs(a.end - a.start) || compareIds(a.pipe.edge.id, b.pipe.edge.id));
     // Swap only for a strict improvement. Since the rails are adjacent, every
     // other pipe retains its turn order relative to both.
     for (let end = fan.length - 1; end > 0;) {
@@ -247,23 +272,25 @@ function route(pipe, boxes, used) {
   function consider(raw) {
     const points = simplify(raw);
     if (!points) return false;
+    const lines = [];
     let blocked = 0,
       congestion = 0,
       length = 0;
-    for (let i = 1; i < points.length; i++) {
-      const p = points[i - 1],
-        q = points[i],
-        s = segment(p, q);
-      blocked += obstacles.reduce((n, r) => n + Number(hits(s, r)), 0);
-      congestion += trackCost(s, used);
-      length += distance(p, q);
+    for (let i = 1; i < points.length; i++) lines.push(segment(points[i - 1], points[i]));
+    // A blocked candidate only competes on its hit count: stop counting once
+    // it cannot beat the least blocked so far, and skip the congestion cost.
+    for (const s of lines) {
+      for (const r of obstacles) if (hits(s, r)) blocked++;
+      if (blocked >= leastHits) return false;
     }
     if (blocked) {
-      if (blocked < leastHits) {
-        leastBlocked = points;
-        leastHits = blocked;
-      }
+      leastBlocked = points;
+      leastHits = blocked;
       return false;
+    }
+    for (const [i, s] of lines.entries()) {
+      congestion += trackCost(s, used);
+      length += distance(points[i], points[i + 1]);
     }
     const cost = length + 28 * (points.length - 2) + congestion;
     if (cost < bestCost) {
@@ -288,7 +315,10 @@ function route(pipe, boxes, used) {
   }
   if (faced && forward && !feedback) {
     if (Math.abs(sx ? from.y - to.y : from.x - to.x) <= 0.5) {
-      if (consider([from, to])) return best;
+      // Draw the straight exactly orthogonal: both ports are computed separately
+      // and may differ by rounding. Move the arrow tip, at most half a pixel.
+      const end = sx ? { ...to, y: from.y } : { ...to, x: from.x };
+      if (consider([from, end])) { pipe.to = end; return best; }
     } else {
       const jog = (turn) => sx
         ? [from, a, { x: turn.x, y: from.y }, { x: turn.x, y: to.y }, b, to]
@@ -306,7 +336,7 @@ function route(pipe, boxes, used) {
     ys.add(r.top - PAD);
     ys.add(r.bottom + PAD);
   }
-  for (const s of used) {
+  for (const s of used.all) {
     const coords = s.h ? ys : xs;
     coords.add(s.line - TRACK);
     coords.add(s.line + TRACK);
@@ -417,15 +447,16 @@ function routePipes(graph, layout, sizes) {
     (a, b) =>
       Number(a.feedback) - Number(b.feedback) ||
       distance(a.from, a.to) - distance(b.from, b.to) ||
-      a.edge.id.localeCompare(b.edge.id),
+      compareIds(a.edge.id, b.edge.id),
   );
-  const segments = [];
+  const tracks = new Tracks();
   for (const p of pipes) {
     const c = layout.corridors?.get(p.edge.id);
     if (c && p.from.side === c.from && p.to.side === c.to) p.corridor = c;
-    p.points = route(p, boxes, segments);
-    segments.push(...pipeSegments(p.points));
+    p.points = route(p, boxes, tracks);
+    for (const s of pipeSegments(p.points)) tracks.add(s);
   }
+  const segments = [];
   const runs = separateTracks(pipes, boxes);
   segments.length = 0;
   for (const p of pipes) {

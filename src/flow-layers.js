@@ -1,3 +1,4 @@
+import { compareIds } from "./flow-ports.js";
 import { median } from "./flow-order.js";
 
 // Longest-path layers describe the forward drawing constraints, never the physical connections.
@@ -50,7 +51,7 @@ export function rankBranches(component, zones, preserveTurns = false) {
     if (!rows[layer]) rows[layer] = [];
     rows[layer].push(n);
   }
-  for (const row of rows) row.sort((a, b) => a[cross] - b[cross] || direction * (a[axis] - b[axis]) || a.id.localeCompare(b.id));
+  for (const row of rows) row.sort((a, b) => a[cross] - b[cross] || direction * (a[axis] - b[axis]) || compareIds(a.id, b.id));
 
   // Sweep both ways. Keep members of an explicit zone together within the rank.
   // Stable ties preserve the previous sweep's downstream order amongst siblings.
@@ -90,7 +91,7 @@ export function rankProcess(component, zones, style) {
   if (![...incoming.values()].some(group => new Set(group.map(e => e.source)).size > 1)) return;
   const priority = [...links].sort((a, b) => (Number(b.edge.data?.flow_rate) || 0) - (Number(a.edge.data?.flow_rate) || 0) ||
     direction * (Math.sign(b.target[axis] - b.source[axis]) - Math.sign(a.target[axis] - a.source[axis])) ||
-    a.edge.id.localeCompare(b.edge.id));
+    compareIds(a.edge.id, b.edge.id));
   let plan = rankBranches(component, zones);
   const returns = new Set();
   if (!plan) {
@@ -125,7 +126,7 @@ export function rankProcess(component, zones, style) {
     lanes.push({ members, order: median(members.map(n => order.get(n))) });
   }
   const cross = crossAxis(plan.axis);
-  lanes.sort((a, b) => a.order - b.order || a.members[0][cross] - b.members[0][cross] || a.members[0].id.localeCompare(b.members[0].id));
+  lanes.sort((a, b) => a.order - b.order || a.members[0][cross] - b.members[0][cross] || compareIds(a.members[0].id, b.members[0].id));
   const trains = lanes.map(lane => lane.members);
   orderProcessTrains(trains, plan.rows, links.filter(link => !returns.has(link)));
   if (style === "transpose") {

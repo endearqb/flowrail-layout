@@ -1,3 +1,7 @@
+// Break ties between IDs by UTF-16 code units. Unlike localeCompare this does
+// not depend on the runtime's locale, so a host and a browser order alike.
+export const compareIds = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
 export const autoPort = /^(top|bottom|left|right)-aw-auto-(\d+)-(\d+)$/;
 export const automatic = id => !id || autoPort.test(id);
 export const faceOf = (id, end) => /^(left|right|top|bottom)(?:-|$)/.exec(id ?? "")?.[1] ??

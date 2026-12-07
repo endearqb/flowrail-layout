@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { arrangeFlowGraph, aspectRank, DEFAULT_ASPECTS, drawFlowGraph, routingQuality } from "./index.js";
+import { arrangeFlowGraph, aspectRank, DEFAULT_ASPECTS, drawFlowGraph, flowLayout, routingQuality } from "./index.js";
 
 const node = (id, x, y) => ({ id, type: "tank", position: { x, y }, data: { label: id } });
 const pipe = (id, source, target, from, to, flow_rate = 10) => ({
@@ -127,4 +127,35 @@ test("折行整体平移到手动固定的节点上，多个固定节点相对�
   const two = { ...chain(12), ui_state: { layout_hints: { N0: null, N11: null } } };
   const kept = arrangeFlowGraph(two).graph;
   assert.ok(ratio(routingQuality(kept, drawFlowGraph(kept).layout)) > 10);
+});
+
+test("同长水力线按 ID 的码元顺序布线，与运行环境的区域设置无关", () => {
+  const graph = {
+    nodes: [node("p", 0, 0), node("q", 400, 0), node("r", 0, 300), node("s", 400, 300), node("t", 0, 600), node("u", 400, 600)],
+    edges: [pipe("a9", "t", "u", "right-source", "left-target"), pipe("a", "p", "q", "right-source", "left-target"),
+      pipe("B", "r", "s", "right-source", "left-target"), pipe("a10", "t", "u", "right-x", "left-x")],
+  };
+  // localeCompare would give a, a10, a9, B (or a, a9, a10, B with numeric collation).
+  assert.deepEqual([...drawFlowGraph(graph).hydraulic.keys()], ["B", "a", "a10", "a9"]);
+});
+
+test("同侧端口按对端中心排序：左上角靠上但中心靠下的高卡片取下方槽位", () => {
+  const graph = {
+    nodes: [node("S", 0, 172), node("tall", 400, 0), node("small", 700, 100)],
+    edges: [pipe("to-tall", "S", "tall"), pipe("to-small", "S", "small")],
+  };
+  const sizes = { nodes: new Map([["S", { width: 120, height: 112 }], ["tall", { width: 120, height: 400 }], ["small", { width: 120, height: 56 }]]), labels: new Map() };
+  const { layout, hydraulic } = drawFlowGraph(graph, { sizes });
+  assert.deepEqual(["to-small", "to-tall"].map(id => layout.routes.get(id).sourceHandle), ["right-aw-auto-1-2", "right-aw-auto-2-2"]);
+  assert.ok(hydraulic.get("to-small").from.y < hydraulic.get("to-tall").from.y);
+  assert.equal(routingQuality(graph, layout, sizes).crossings, 0);
+});
+
+test("flowLayout 的选项对象与旧的位置参数写法结果一致", () => {
+  const graph = chain(6, [pipe("back", "N4", "N1")]);
+  const authored = new Set(graph.nodes.map(n => n.id));
+  const strip = l => JSON.stringify([[...l.positions], [...l.routes], [...l.recycles]]);
+  assert.equal(strip(flowLayout(graph, undefined, { authored, ranking: "arrange" })),
+    strip(flowLayout(graph, undefined, authored, undefined, "arrange")));
+  assert.equal(strip(flowLayout(graph)), strip(flowLayout(graph, undefined, {})));
 });

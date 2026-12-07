@@ -2,7 +2,7 @@
 // serpentine bands, so each band turn joins two adjacent cards; the main axis
 // may also be transposed. Only the candidates are produced here. The caller
 // routes and scores every one of them like any other arrangement.
-import { nodeSize } from "./flow-ports.js";
+import { compareIds, nodeSize } from "./flow-ports.js";
 
 /** Preferred frames in order: 1:1, 4:3, 3:4, 16:9, 9:16 (width / height). */
 export const DEFAULT_ASPECTS = Object.freeze([1, 4 / 3, 3 / 4, 16 / 9, 9 / 16]);
@@ -35,7 +35,7 @@ export function aspectRank(width, height, aspects = DEFAULT_ASPECTS) {
 function columnsOf(nodes, axis, direction) {
   const size = extent(axis);
   const lo = n => direction > 0 ? n[axis] : -(n[axis] + n[size]);
-  const sorted = [...nodes].sort((a, b) => lo(a) - lo(b) || a.id.localeCompare(b.id, "en"));
+  const sorted = [...nodes].sort((a, b) => lo(a) - lo(b) || compareIds(a.id, b.id));
   const columns = [];
   let end = -Infinity;
   for (const n of sorted) {
