@@ -1,13 +1,13 @@
-import { applyFlowLayout, flowLayout, nodeSize, proposalFlowAlternatives, proposalFlowLayout } from "./src/flow-layout.js";
-import { routeHydraulicEdges, routingQuality } from "./src/flow-routing.js";
-import { aspectLabel, aspectRank, DEFAULT_ASPECTS } from "./src/flow-aspect.js";
+import { applyFlowLayout, flowLayout, nodeSize, proposalFlowAlternatives, proposalFlowChoices, proposalFlowLayout, proposedSizes, rowStretch, unchangedLayoutReason } from "./src/flow-layout.js";
+import { evaluateRouting, routeHydraulicEdges, routingQuality } from "./src/flow-routing.js";
+import { aspectLabel, aspectRank, DEFAULT_ASPECTS, normalizeAspects, packComponentLayouts, packDirectionalLayouts, parseAspect } from "./src/flow-aspect.js";
 import { bandWidth, rectOf, transferRoute } from "./src/edge-geometry.js";
 
-export { applyFlowLayout, flowLayout, proposalFlowAlternatives, proposalFlowLayout, unchangedLayoutReason } from "./src/flow-layout.js";
+export { applyFlowLayout, flowLayout, proposalFlowAlternatives, proposalFlowChoices, proposalFlowLayout, proposedSizes, rowStretch, unchangedLayoutReason } from "./src/flow-layout.js";
 export { autoPortOffset, connectedPorts, labelSize, nodeSize, portInset } from "./src/flow-ports.js";
-export { routeHydraulicEdges, routingQuality } from "./src/flow-routing.js";
+export { evaluateRouting, routeHydraulicEdges, routingQuality } from "./src/flow-routing.js";
 export * from "./src/edge-geometry.js";
-export { aspectLabel, aspectRank, DEFAULT_ASPECTS, normalizeAspects, parseAspect } from "./src/flow-aspect.js";
+export { aspectLabel, aspectRank, DEFAULT_ASPECTS, normalizeAspects, packComponentLayouts, packDirectionalLayouts, parseAspect } from "./src/flow-aspect.js";
 
 const nodePair = edge => JSON.stringify([edge.source, edge.target].sort());
 
@@ -60,9 +60,9 @@ export function drawFlowGraph(graph, { sizes = { nodes: new Map(), labels: new M
  * `aspects` lists the preferred frames in order: numbers (width / height) or
  * strings such as "16:9"; pass `[]` to keep the drawing's own proportions.
  */
-export function arrangeFlowGraph(graph, { viewport, bindings, sizes, flowOf, aspects } = {}) {
+export function arrangeFlowGraph(graph, { viewport, bindings, sizes, flowOf, aspects = DEFAULT_ASPECTS, fit = false, direction = null } = {}) {
   const copy = structuredClone(graph);
-  const patch = proposalFlowLayout(copy, [{ kind: "arrange_layout", id: "graph" }], [], viewport, bindings, { aspects });
+  const patch = proposalFlowLayout(copy, [{ kind: "arrange_layout", id: "graph" }], [], viewport, bindings, { aspects, fit, direction });
   applyFlowLayout(copy, patch);
   return { graph: copy, patch, ...drawFlowGraph(copy, { sizes, flowOf }) };
 }

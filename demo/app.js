@@ -101,6 +101,8 @@ const icons = {
   warehouse: "M12 5v14m-7-9h14M5 10V6H2m3 4v8H2m17-8V6h3m-3 4v8h3",
   aspect: "M4 4h16v16H4zM8 9h8v3H8v3h8",
   frames: "M3 6h11v12H3zM14 9h7v9h-7",
+  multicycle: "M3 12h18M7 9V5h10v4m-2 0 2-2M7 15v4h10v-4m-8 4-2-2",
+  sections: "M3 4h8v7H3zM13 4h8v7h-8zM3 13h8v7H3zM13 13h8v7h-8z",
 };
 function syncLegend() {
   for (const b of get("legend").children) b.setAttribute("aria-pressed", String(group === b.dataset.group));

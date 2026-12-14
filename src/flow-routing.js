@@ -64,6 +64,28 @@ function offsetTrack(points, index, offset) {
     ...(last ? [far, b] : []), ...points.slice(index + 2)]);
 }
 
+function lowerLine(list, line) {
+  let lo = 0, hi = list.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid].line < line) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+function dedupeCoords(set, pinA, pinB) {
+  const sorted = [...set].sort((a, b) => a - b), result = [];
+  for (const v of sorted) {
+    const isPin = v === pinA || v === pinB, last = result.at(-1);
+    if (last !== undefined && Math.abs(v - last) < 0.5) {
+      if (isPin) {
+        if (last === pinA || last === pinB) { if (v !== last) result.push(v); }
+        else result[result.length - 1] = v;
+      }
+      continue;
+    }
+    result.push(v);
+  }
+  return result;
+}
+
 function separateTracks(pipes, boxes) {
   const runs = new Map(pipes.map(p => [p, pipeSegments(p.points)]));
   const shared = new Set();
@@ -78,13 +100,35 @@ function separateTracks(pipes, boxes) {
   // Prefer the offset with fewer shared runs, then the fewest crossings.
   for (const pipe of [...pipes].reverse()) {
     if (!shared.has(pipe) || pipe.corridor) continue;
-    const others = pipes.filter(p => p !== pipe).flatMap(p => runs.get(p));
+    const byAxis = { h: [], v: [] };
+    for (const other of pipes) {
+      if (other === pipe) continue;
+      for (const t of runs.get(other)) (t.h ? byAxis.h : byAxis.v).push(t);
+    }
+    byAxis.h.sort((a, b) => a.line - b.line);
+    byAxis.v.sort((a, b) => a.line - b.line);
     const obstacles = boxes.map(r => {
       const pad = r.id === pipe.edge.source || r.id === pipe.edge.target ? 0 : PAD;
       return { left: r.left - pad, right: r.right + pad, top: r.top - pad, bottom: r.bottom + pad };
     });
-    const conflicts = s => others.reduce((n, t) => n + Number(sharedTrack(s, t)), 0);
-    const crossings = lines => lines.reduce((n, s) => n + others.reduce((k, t) => k + Number(!!intersect(s, t)), 0), 0);
+    const conflicts = s => {
+      const list = s.h ? byAxis.h : byAxis.v;
+      let count = 0;
+      for (let k = lowerLine(list, s.line - 0.5); k < list.length && list[k].line - s.line < 0.5; k++) {
+        if (sharedTrack(s, list[k])) count++;
+      }
+      return count;
+    };
+    const crossings = lines => {
+      let cuts = 0;
+      for (const s of lines) {
+        const list = s.h ? byAxis.v : byAxis.h;
+        for (let k = lowerLine(list, s.lo + 0.5); k < list.length && list[k].line < s.hi - 0.5; k++) {
+          if (intersect(s, list[k])) cuts++;
+        }
+      }
+      return cuts;
+    };
     for (let i = runs.get(pipe).length - 1; i >= 0; i--) {
       const current = runs.get(pipe);
       if (!current[i] || !conflicts(current[i])) continue;
@@ -341,29 +385,21 @@ function route(pipe, boxes, used) {
     coords.add(s.line - TRACK);
     coords.add(s.line + TRACK);
   }
+  const xsList = dedupeCoords(xs, a.x, b.x), ysList = dedupeCoords(ys, a.y, b.y);
   if (!facingReturn) {
     consider([from, a, { x: b.x, y: a.y }, b, to]);
     consider([from, a, { x: a.x, y: b.y }, b, to]);
   }
-  for (const x of xs) {
+  for (const x of xsList) {
     if (facingReturn && !sx && x >= Math.min(a.x, b.x) - PAD && x <= Math.max(a.x, b.x) + PAD) continue;
     if (!facingReturn || !sx) consider([from, a, { x, y: a.y }, { x, y: b.y }, b, to]);
   }
-  for (const y of ys) {
+  for (const y of ysList) {
     if (facingReturn && sx && y >= Math.min(a.y, b.y) - PAD && y <= Math.max(a.y, b.y) + PAD) continue;
     if (!facingReturn || sx) consider([from, a, { x: a.x, y }, { x: b.x, y }, b, to]);
   }
   if (!best) {
-    const steps = aroundObstacles(
-      a,
-      b,
-      [...xs].sort((x, y) => x - y),
-      [...ys].sort((x, y) => x - y),
-      obstacles,
-      used,
-      from,
-      to,
-    );
+    const steps = aroundObstacles(a, b, xsList, ysList, obstacles, used, from, to);
     if (steps) consider([from, ...steps, to]);
   }
   // Manually overlapping cards can physically enclose a port. Keep its real endpoints reachable.
@@ -372,6 +408,17 @@ function route(pipe, boxes, used) {
 
 function labelPoint(pipe, boxes, labels, segments) {
   const { points, size, gaps } = pipe;
+  const bounds = (p) => ({
+    left: p.x - size.width / 2 - 4,
+    right: p.x + size.width / 2 + 4,
+    top: p.y - size.height / 2 - 4,
+    bottom: p.y + size.height / 2 + 4,
+  });
+  const hitsRect = (o, r) => o.left < r.right && o.right > r.left && o.top < r.bottom && o.bottom > r.top;
+  const overlaps = (r) => boxes.some((o) => hitsRect(o, r)) || labels.some((o) => hitsRect(o, r));
+  const crosses = (r) =>
+    gaps.some((g) => g.x + PAD > r.left && g.x - PAD < r.right && g.y + PAD > r.top && g.y - PAD < r.bottom) ||
+    segments.some((other) => other.owner !== pipe && hits(other, r));
   let best,
     bestScore = Infinity;
   for (let i = 1; i < points.length; i++) {
@@ -383,24 +430,31 @@ function labelPoint(pipe, boxes, labels, segments) {
     const half = (s.h ? size.width : size.height) / 2;
     for (const fraction of [0.5, 0.25, 0.75, 0.125, 0.875]) {
       const p = { x: a.x + (b.x - a.x) * fraction, y: a.y + (b.y - a.y) * fraction };
-      const r = {
-        left: p.x - size.width / 2 - 4,
-        right: p.x + size.width / 2 + 4,
-        top: p.y - size.height / 2 - 4,
-        bottom: p.y + size.height / 2 + 4,
-      };
-      const overlaps = [...boxes, ...labels].some(
-        (o) => o.left < r.right && o.right > r.left && o.top < r.bottom && o.bottom > r.top,
-      );
+      const r = bounds(p);
       const clearance = Math.min(fraction, 1 - fraction) * length - half;
-      const crosses =
-        gaps.some((g) => g.x + PAD > r.left && g.x - PAD < r.right && g.y + PAD > r.top && g.y - PAD < r.bottom) ||
-        segments.some((other) => other.owner !== pipe && hits(other, r));
       const score =
-        (overlaps ? 1e7 : 0) + (crosses ? 1e5 : 0) + Math.max(0, 20 - clearance) * 100 + i + Math.abs(0.5 - fraction);
+        (overlaps(r) ? 1e7 : 0) + (crosses(r) ? 1e5 : 0) + Math.max(0, 20 - clearance) * 100 + i + Math.abs(0.5 - fraction);
       if (score < bestScore) {
         bestScore = score;
         best = { p, r };
+      }
+    }
+  }
+  // A fixed vertical train may have less than a label's height above or
+  // below a delay. Use the clear side of that port without moving the train.
+  if (!best || overlaps(best.r)) {
+    for (const [id, port] of [[pipe.edge.source, pipe.from], [pipe.edge.target, pipe.to]]) {
+      if (horizontal(port.side)) continue;
+      const delay = boxes.find(b => b.id === id && b.delay);
+      if (!delay) continue;
+      const offset = size.width / 2 + 8;
+      for (const y of [port.y, port.y - normal[port.side][1] * size.height / 2]) {
+        for (const x of [delay.right + offset, delay.left - offset]) {
+          const p = { x, y }, r = bounds(p);
+          if (overlaps(r) || crosses(r)) continue;
+          labels.push(r);
+          return p;
+        }
       }
     }
   }
@@ -416,6 +470,7 @@ function routePipes(graph, layout, sizes) {
     const { x: left, y: top } = layout.positions.get(n.id) ?? n.position;
     return {
       id: n.id,
+      delay: n.type === "hydraulic_delay",
       left,
       top,
       right: left + Math.max(size.width, ports?.width ?? 0),
@@ -456,19 +511,24 @@ function routePipes(graph, layout, sizes) {
     p.points = route(p, boxes, tracks);
     for (const s of pipeSegments(p.points)) tracks.add(s);
   }
-  const segments = [];
   const runs = separateTracks(pipes, boxes);
-  segments.length = 0;
+  const segments = [], hSegs = [], vSegs = [];
   for (const p of pipes) {
-    const items = runs.get(p).map(s => ({ ...s, owner: p }));
-    for (const s of items)
-      for (const other of segments) {
-        const g = intersect(s, other);
-        if (g) (s.h ? other : s).owner.gaps.push(g);
-      }
-    segments.push(...items);
+    for (const s of runs.get(p)) {
+      const item = { ...s, owner: p };
+      segments.push(item);
+      (item.h ? hSegs : vSegs).push(item);
+    }
   }
-  return { pipes, boxes, segments };
+  hSegs.sort((a, b) => a.line - b.line);
+  vSegs.sort((a, b) => a.line - b.line);
+  for (const h of hSegs) {
+    for (let i = lowerLine(vSegs, h.lo + 0.5); i < vSegs.length && vSegs[i].line < h.hi - 0.5; i++) {
+      const v = vSegs[i];
+      if (between(h.line, v.lo, v.hi)) v.owner.gaps.push({ x: v.line, y: h.line });
+    }
+  }
+  return { pipes, boxes, segments, hSegs, vSegs };
 }
 
 export function routeHydraulicEdges(graph, layout, sizes) {
@@ -485,26 +545,72 @@ export function routeHydraulicEdges(graph, layout, sizes) {
   return result;
 }
 
+function boxLower(list, key, value) {
+  let lo = 0, hi = list.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid][key] < value) lo = mid + 1; else hi = mid; }
+  return lo;
+}
 
 // Host arrangement compares the final orthogonal centerlines, including pairs
 // that share a source. Ordinary canvas renders never run a candidate search.
-export function routingQuality(graph, layout, sizes = { nodes: new Map(), labels: new Map() }) {
-  const { pipes, boxes, segments } = routePipes(graph, layout, sizes);
-  let overlaps = 0, obstructions = 0;
-  for (const [i, s] of segments.entries()) {
+export function evaluateRouting(graph, layout, sizes = { nodes: new Map(), labels: new Map() }) {
+  const { pipes, boxes, segments, hSegs, vSegs } = routePipes(graph, layout, sizes);
+  const countOverlaps = list => {
+    let count = 0;
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      for (let j = i + 1; j < list.length; j++) {
+        const t = list[j];
+        if (t.line - s.line >= 0.5) break;
+        if (s.owner !== t.owner && extent(s.lo, s.hi, t.lo, t.hi) > 1) count++;
+      }
+    }
+    return count;
+  };
+  const overlaps = countOverlaps(hSegs) + countOverlaps(vSegs);
+  const boxesByLeft = [...boxes].sort((a, b) => a.left - b.left);
+  const boxesByTop = [...boxes].sort((a, b) => a.top - b.top);
+  const maxW = Math.max(0, ...boxes.map(r => r.right - r.left));
+  const maxH = Math.max(0, ...boxes.map(r => r.bottom - r.top));
+  let obstructions = 0;
+  for (const s of hSegs) {
     const { source, target } = s.owner.edge;
-    for (const r of boxes) if (r.id !== source && r.id !== target && hits(s, r)) obstructions++;
-    for (let j = 0; j < i; j++) {
-      const t = segments[j];
-      if (s.owner !== t.owner && sharedTrack(s, t)) overlaps++;
+    for (let i = boxLower(boxesByTop, "top", s.line - maxH); i < boxesByTop.length && boxesByTop[i].top < s.line; i++) {
+      const r = boxesByTop[i];
+      if (r.id !== source && r.id !== target && s.line < r.bottom && s.lo < r.right && s.hi > r.left) obstructions++;
     }
   }
-  for (const [i, r] of boxes.entries()) for (let j = 0; j < i; j++) {
-    const other = boxes[j];
-    if (r.left < other.right && r.right > other.left && r.top < other.bottom && r.bottom > other.top) obstructions++;
+  for (const s of vSegs) {
+    const { source, target } = s.owner.edge;
+    for (let i = boxLower(boxesByLeft, "left", s.line - maxW); i < boxesByLeft.length && boxesByLeft[i].left < s.line; i++) {
+      const r = boxesByLeft[i];
+      if (r.id !== source && r.id !== target && s.line < r.right && s.lo < r.bottom && s.hi > r.top) obstructions++;
+    }
   }
-  return { obstructions, overlaps, crossings: pipes.reduce((sum, p) => sum + p.gaps.length, 0),
-    width: Math.max(...boxes.map(r => r.right)) - Math.min(...boxes.map(r => r.left)),
-    height: Math.max(...boxes.map(r => r.bottom)) - Math.min(...boxes.map(r => r.top)),
-    bends: pipes.reduce((sum, p) => sum + p.points.length - 2, 0) };
+  for (let i = 0; i < boxesByLeft.length; i++) {
+    const r = boxesByLeft[i];
+    for (let j = i + 1; j < boxesByLeft.length; j++) {
+      const other = boxesByLeft[j];
+      if (other.left >= r.right) break;
+      if (r.top < other.bottom && r.bottom > other.top) obstructions++;
+    }
+  }
+  let length = 0;
+  for (const s of segments) length += s.hi - s.lo;
+  return {
+    pipes,
+    quality: {
+      obstructions,
+      overlaps,
+      crossings: pipes.reduce((sum, p) => sum + p.gaps.length, 0),
+      width: Math.max(...boxes.map(r => r.right)) - Math.min(...boxes.map(r => r.left)),
+      height: Math.max(...boxes.map(r => r.bottom)) - Math.min(...boxes.map(r => r.top)),
+      bends: pipes.reduce((sum, p) => sum + p.points.length - 2, 0),
+      length,
+    },
+  };
+}
+
+export function routingQuality(graph, layout, sizes = { nodes: new Map(), labels: new Map() }) {
+  return evaluateRouting(graph, layout, sizes).quality;
 }

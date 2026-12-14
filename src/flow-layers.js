@@ -5,7 +5,7 @@ import { median } from "./flow-order.js";
 const crossAxis = axis => axis === "x" ? "y" : "x";
 const sizeOf = axis => axis === "x" ? "width" : "height";
 
-export function rankBranches(component, zones, preserveTurns = false) {
+export function rankBranches(component, zones, preserveTurns = false, allowSerial = false, forcedAxis = null) {
   const { nodes, links } = component;
   const incoming = new Map(nodes.map(n => [n, []])), outgoing = new Map(nodes.map(n => [n, []]));
   for (const { source, target } of links) {
@@ -13,7 +13,7 @@ export function rankBranches(component, zones, preserveTurns = false) {
     outgoing.get(source).push(target);
   }
   const branches = peers => peers.some(peer => peer !== peers[0]);
-  if (!nodes.some(n => branches(outgoing.get(n)) || branches(incoming.get(n)))) return;
+  if (!allowSerial && !nodes.some(n => branches(outgoing.get(n)) || branches(incoming.get(n)))) return;
   const degree = new Map(nodes.map(n => [n, incoming.get(n).length]));
   const queue = nodes.filter(n => degree.get(n) === 0), rank = new Map(nodes.map(n => [n, 0]));
   for (let i = 0; i < queue.length; i++) {
@@ -33,9 +33,9 @@ export function rankBranches(component, zones, preserveTurns = false) {
     balance.x += Math.sign(target.x - source.x);
     balance.y += Math.sign(target.y - source.y);
   }
-  let axis = component.axis;
+  let axis = forcedAxis || component.axis;
   const other = crossAxis(axis);
-  if (Math.abs(balance[axis]) !== links.length && Math.abs(balance[other]) === links.length) axis = other;
+  if (!forcedAxis && Math.abs(balance[axis]) !== links.length && Math.abs(balance[other]) === links.length) axis = other;
   const direction = Math.sign(balance[axis]) || 1, cross = crossAxis(axis);
   // A serial run explicitly drawn across the main flow (e.g. final polishing)
   // carries its own direction. Keep the author's rows and route that train locally.
@@ -83,19 +83,97 @@ export function rankBranches(component, zones, preserveTurns = false) {
     start: Math.min(...nodes.map(n => n[axis])), margin: Math.min(...nodes.map(n => n[cross])) };
 }
 
-// Prefer the larger through-flow at splits and joins. A link that closes a
-// directed cycle remains in the engineering graph and takes an outside return.
-export function rankProcess(component, zones, style) {
-  const { nodes, links, axis, direction } = component;
-  const incoming = Map.groupBy(links, link => link.target);
-  if (![...incoming.values()].some(group => new Set(group.map(e => e.source)).size > 1)) return;
-  const priority = [...links].sort((a, b) => (Number(b.edge.data?.flow_rate) || 0) - (Number(a.edge.data?.flow_rate) || 0) ||
-    direction * (Math.sign(b.target[axis] - b.source[axis]) - Math.sign(a.target[axis] - a.source[axis])) ||
-    compareIds(a.edge.id, b.edge.id));
-  let plan = rankBranches(component, zones);
+function tarjanSCC(nodes, links) {
+  const adj = new Map(nodes.map(n => [n, []]));
+  for (const link of links) adj.get(link.source).push(link.target);
+  let index = 0;
+  const indices = new Map(), low = new Map(), onStack = new Set(), stack = [], sccs = [];
+  function visit(v) {
+    indices.set(v, index);
+    low.set(v, index);
+    index++;
+    stack.push(v);
+    onStack.add(v);
+    for (const w of adj.get(v)) {
+      if (!indices.has(w)) {
+        visit(w);
+        low.set(v, Math.min(low.get(v), low.get(w)));
+      } else if (onStack.has(w)) {
+        low.set(v, Math.min(low.get(v), indices.get(w)));
+      }
+    }
+    if (low.get(v) === indices.get(v)) {
+      const comp = new Set();
+      while (true) {
+        const w = stack.pop();
+        onStack.delete(w);
+        comp.add(w);
+        if (w === v) break;
+      }
+      sccs.push(comp);
+    }
+  }
+  for (const n of nodes) if (!indices.has(n)) visit(n);
+  return sccs;
+}
+
+// Compute shortest-hop distances inside an SCC from entry/exit boundary nodes so
+// a continuous forward process backbone is kept ahead of high-flow internal recycles.
+function bfsDistances(seeds, adj) {
+  const dist = new Map(seeds.map(n => [n, 0]));
+  const queue = [...seeds];
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i], nextDist = dist.get(cur) + 1;
+    for (const peer of adj.get(cur)) {
+      if (!dist.has(peer)) {
+        dist.set(peer, nextDist);
+        queue.push(peer);
+      }
+    }
+  }
+  return dist;
+}
+
+function breakCycles(nodes, links, axis, direction) {
   const returns = new Set();
-  if (!plan) {
-    const forward = new Map(nodes.map(n => [n, []]));
+  const sccs = tarjanSCC(nodes, links);
+  for (const comp of sccs) {
+    if (comp.size <= 1) continue;
+    const outAdj = new Map([...comp].map(n => [n, []]));
+    const inAdj = new Map([...comp].map(n => [n, []]));
+    const hasExtIn = new Set(), hasExtOut = new Set();
+    const compLinks = [];
+    for (const link of links) {
+      const sIn = comp.has(link.source), tIn = comp.has(link.target);
+      if (sIn && tIn) {
+        outAdj.get(link.source).push(link.target);
+        inAdj.get(link.target).push(link.source);
+        compLinks.push(link);
+      } else if (!sIn && tIn) hasExtIn.add(link.target);
+      else if (sIn && !tIn) hasExtOut.add(link.source);
+    }
+    const entries = [...comp].filter(n => n.type === "input" || hasExtIn.has(n));
+    const exits = [...comp].filter(n => n.type === "output" || hasExtOut.has(n));
+    const entryDist = entries.length ? bfsDistances(entries, outAdj) : null;
+    const exitDist = exits.length ? bfsDistances(exits, inAdj) : null;
+    const backboneScore = link => {
+      let score = 0;
+      if (entryDist) {
+        const ds = entryDist.get(link.source), dt = entryDist.get(link.target);
+        if (ds !== undefined && dt !== undefined) score += Math.sign(dt - ds);
+      }
+      if (exitDist) {
+        const ds = exitDist.get(link.source), dt = exitDist.get(link.target);
+        if (ds !== undefined && dt !== undefined) score += Math.sign(ds - dt);
+      }
+      return score;
+    };
+    const priority = [...compLinks].sort((a, b) =>
+      backboneScore(b) - backboneScore(a) ||
+      (Number(b.edge.data?.flow_rate) || 0) - (Number(a.edge.data?.flow_rate) || 0) ||
+      direction * (Math.sign(b.target[axis] - b.source[axis]) - Math.sign(a.target[axis] - a.source[axis])) ||
+      compareIds(a.edge.id, b.edge.id));
+    const forward = new Map([...comp].map(n => [n, []]));
     for (const link of priority) {
       const reached = new Set([link.target]);
       for (const n of reached) {
@@ -105,9 +183,25 @@ export function rankProcess(component, zones, style) {
       if (reached.has(link.source)) returns.add(link);
       else forward.get(link.source).push(link.target);
     }
-    plan = rankBranches({ ...component, links: links.filter(link => !returns.has(link)) }, zones);
   }
-  if (!plan || (!returns.size && plan.rows[0].length < 2)) return;
+  return returns;
+}
+
+// Prefer the source-to-sink backbone and larger through-flow at splits and joins.
+// A link that closes a directed cycle remains in the engineering graph and takes an outside return.
+export function rankProcess(component, zones, style, forcedAxis = null) {
+  const { nodes, links, axis, direction } = component;
+  const incoming = Map.groupBy(links, link => link.target);
+  const hasJoin = [...incoming.values()].some(group => new Set(group.map(e => e.source)).size > 1);
+  const returns = breakCycles(nodes, links, axis, direction);
+  if (!hasJoin && !returns.size) return;
+  const priority = [...links].sort((a, b) => (Number(b.edge.data?.flow_rate) || 0) - (Number(a.edge.data?.flow_rate) || 0) ||
+    direction * (Math.sign(b.target[axis] - b.source[axis]) - Math.sign(a.target[axis] - a.source[axis])) ||
+    compareIds(a.edge.id, b.edge.id));
+  let plan = returns.size || forcedAxis
+    ? rankBranches({ ...component, links: links.filter(link => !returns.has(link)) }, zones, false, true, forcedAxis)
+    : rankBranches(component, zones);
+  if (!plan || (!returns.size && !forcedAxis && plan.rows[0].length < 2)) return;
   if (style === "stages") return { ...plan, returns };
   const prev = new Map(), next = new Map();
   for (const link of priority) {
@@ -221,7 +315,7 @@ export function placeRanks(plan, gap, stageGap, track) {
     let lane = margin;
     for (const members of plan.lanes) {
       const width = Math.max(...members.map(n => n[size]));
-      for (const n of members) n[cross] = lane + (width - n[size]) / 2;
+      for (const n of members) n[cross] = Math.round(lane + (width - n[size]) / 2);
       lane += width + gap;
     }
   }

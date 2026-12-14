@@ -33,8 +33,8 @@ function buildFrame(drawing, fallbackGraph, title, note, { sizes = emptySizes(),
 // Each step is a complete model state. The public API computes its cards, routes,
 // label positions and counts. Only the transition between two drawings is animated.
 // The original scenes demonstrate the viewport rules alone: `aspects: []`.
-function frame(graph, title, note, { viewport, sizes = emptySizes(), focus = [], aspects = [] } = {}) {
-  const drawing = viewport ? arrangeFlowGraph(graph, { viewport, sizes, aspects }) : drawFlowGraph(graph, { sizes });
+function frame(graph, title, note, { viewport, sizes = emptySizes(), focus = [], aspects = [], direction = null } = {}) {
+  const drawing = viewport ? arrangeFlowGraph(graph, { viewport, sizes, aspects, direction }) : drawFlowGraph(graph, { sizes });
   return buildFrame(drawing, graph, title, note, { sizes, focus });
 }
 
@@ -152,8 +152,8 @@ function squareFrame() {
   const viewport = { width: 1200, height: 800 };
   const trains = twoTrainsGraph();
   return [frame(line, "十一级串联工艺", "原水依次流经十一座构筑物，好氧池向缺氧池内回流。按原有坐标绘制为一条长带。"),
-    frame(line, "不限画框：沿主轴展开", "关闭宽高比偏好（aspects: []）整理。卡片排成一行，图宽约为图高的五十倍。", { viewport }),
-    frame(line, "1:1 优先：蛇形折行", "默认偏好依次为 1:1、4:3、3:4、16:9、9:16。主链折成往返的几段，转弯处只经过一根管；折出的 1.40 还差一档，于是拉开段间距进入 1:1。内回流不增加交叉。",
+    frame(line, "不限画框：沿主轴展开", "关闭宽高比偏好（aspects: []）整理。卡片排成细长的单列（高宽比约 12:1），虽比横向更省视口缩放，仍未折行进入优先画框。", { viewport }),
+    frame(line, "1:1 优先：蛇形折行", "默认偏好依次为 1:1、4:3、3:4、16:9、9:16、21:9、9:21。主链折成往返的几段，转弯处只经过一根管；折出的 1.40 还差一档，于是拉开段间距进入 1:1。内回流不增加交叉。",
       { viewport, aspects: DEFAULT_ASPECTS, focus: ["S5-S4"] }),
     frame(trains, "两条并行处理线", "两组六级处理线并联。不限画框时整理为细长的两行。", { viewport }),
     frame(trains, "多车道折行：嵌套 U 形弯", "两条线同时折返。下一段整体旋转半周，外侧车道在弯道上仍走外侧，两组转弯管互不交叉。",
@@ -164,18 +164,159 @@ function squareFrame() {
 
 function frameAlternatives() {
   const trains = twoTrainsGraph();
-  const requested = ["1:1", "4:3", "3:4", "16:9", "9:16", "21:9"];
+  const requested = ["1:1", "4:3", "3:4", "16:9", "9:16", "21:9", "9:21"];
   const descriptions = {
     "1:1": "arrangeFlowAlternatives 只运行一次分层与排序，再按各画框分别折叠与拉伸间距。方形画框折成三段，保留嵌套 U 形弯且无交叉。",
     "4:3": "复用同样整齐的三段折法，适度拉开水平间距，将整图比例落入 4:3 画框，直管仍保持平直。",
-    "3:4": "同样复用 10 折点的三段折法，改为拉开段间纵距进入竖向 3:4，避免引入更多折点。",
+    "3:4": "同样复用整齐的三段折法，改为拉开段间纵距进入竖向 3:4，避免引入更多折点。",
     "16:9": "换用更宽的折返方案，适合宽屏演示与汇报版面，全部管道仍无交叉。",
     "9:16": "面向移动端或竖版报告，将两条处理线折叠为纵向往返布局，落入 9:16 档内。",
     "21:9": "沿用 16:9 的整齐折法并拉开水平留白，使整体进入超宽 21:9 画框，同列卡片依然对齐。",
+    "9:21": "复用竖向往返折法并拉开纵距，使整体进入超窄 9:21 画框且无交叉。",
   };
-  return arrangeFlowAlternatives(trains, { viewport: { width: 1200, height: 800 }, aspects: requested }).map(alt =>
-    buildFrame(alt, trains, "画框备选：" + alt.label,
-      "实际宽高比 " + alt.ratio.toFixed(2) + "（" + (alt.matched ? "命中档位" : "最接近") + "）。" + descriptions[alt.label]));
+  const viewport = { width: 1200, height: 800 };
+  return [
+    ...arrangeFlowAlternatives(trains, { viewport, aspects: requested }).map(alt =>
+      buildFrame(alt, trains, "画框备选：" + alt.label,
+        "实际宽高比 " + alt.ratio.toFixed(2) + "（" + (alt.matched ? "命中档位" : "最接近") + "）。" + descriptions[alt.label])),
+    buildFrame(arrangeFlowGraph(trains, { viewport, direction: "x" }), trains, "方向展开：横向",
+      "指定 direction: \"x\" 沿横向自然展开，不刻意拉伸空白以凑齐固定比例，两条并行线仅 2 个折点且无交叉。"),
+    buildFrame(arrangeFlowGraph(trains, { viewport, direction: "y" }), trains, "方向展开：纵向",
+      "指定 direction: \"y\" 沿纵向自然展开，并行线转为自上而下的对称双列，无交叉、无重叠。"),
+  ];
+}
+
+function nestedRecycles() {
+  const viewport = { width: 1200, height: 800 };
+  const a2o = {
+    nodes: [
+      node("in", "原水进水", 0, 0, "input"),
+      node("ana", "厌氧池", 260, 0, "asm1"),
+      node("aer", "好氧池", 520, 0, "asm1"),
+      node("ano", "缺氧池", 780, 0, "asm1"),
+      node("sed", "二沉池", 1040, 0, "tank", "沉淀分离"),
+      node("out", "出水口", 1300, 0, "output"),
+    ],
+    edges: [
+      pipe("in", "ana", 100),
+      pipe("ana", "ano", 200),
+      pipe("ano", "aer", 500),
+      pipe("aer", "sed", 200),
+      pipe("sed", "out", 100),
+      pipe("aer", "ano", 300, "inner"),
+      pipe("sed", "ana", 100, "outer"),
+    ],
+  };
+  const aaoMbr = {
+    nodes: [
+      node("in", "原水进水", 0, 0, "input"),
+      node("pre", "预缺氧池", 260, 0, "asm1"),
+      node("ana", "厌氧池", 520, 0, "asm1"),
+      node("ano", "缺氧池", 780, 0, "asm1"),
+      node("aer", "好氧池", 1040, 0, "asm1"),
+      node("mbr", "MBR 膜池", 1300, 0, "tank", "膜分离"),
+      node("out", "产水出口", 1560, 0, "output"),
+      node("was", "剩余排泥", 1300, 220, "output"),
+    ],
+    edges: [
+      pipe("in", "pre", 100),
+      pipe("pre", "ana", 200),
+      pipe("ana", "ano", 250),
+      pipe("ano", "aer", 550),
+      pipe("aer", "mbr", 550),
+      pipe("mbr", "out", 95),
+      pipe("mbr", "was", 5, "outer"),
+      pipe("ana", "pre", 100, "inner"),
+      pipe("ano", "ana", 50, "inner"),
+      pipe("mbr", "aer", 300, "inner"),
+      pipe("mbr", "pre", 150, "outer"),
+    ],
+  };
+  return [
+    frame(a2o, "A2O 高倍率内回流（初始乱序）", "缺氧池与好氧池位置倒置，300% 内回流与外回流在主链上形成多处交叉。", {
+      focus: ["aer-ano", "sed-ana"],
+    }),
+    frame(a2o, "主干识别与回流分侧", "基于 Tarjan 强连通分量与进出水主干得分还原单调工艺顺序，区间图 2 着色将内回流与污泥回流分置主链两侧，交叉清零。", {
+      viewport, focus: ["aer-ano", "sed-ana"],
+    }),
+    frame(aaoMbr, "AAO+MBR 四重回流（初始）", "预缺氧、厌氧、缺氧、好氧与 MBR 膜池之间存在四条相互重叠的回流管线。", {
+      focus: ["ana-pre", "ano-ana", "mbr-aer", "mbr-pre"],
+    }),
+    frame(aaoMbr, "四重嵌套回流零交叉整理", "四条重叠回流按区间图 2 着色分置两侧，同侧拱弧端口按嵌套次序排布，总管线大幅缩短且无交叉、无遮挡。", {
+      viewport, focus: ["ana-pre", "ano-ana", "mbr-aer", "mbr-pre"],
+    }),
+  ];
+}
+
+function sectionsAndDosing() {
+  const dosing = {
+    nodes: [
+      node("in1", "高浓进水", 40, 40, "input"),
+      node("in2", "低浓进水", 520, 40, "input"),
+      node("scr1", "格栅 A", 280, 140),
+      node("scr2", "格栅 B", 40, 140),
+      node("primary", "初沉池", 180, 280),
+      node("anoxic", "缺氧池", 360, 420, "asm1"),
+      node("aerobic", "好氧池", 160, 560, "asm1"),
+      node("clarifier", "二沉池", 360, 700, "tank", "沉淀分离"),
+      node("filter", "深度滤池", 160, 840),
+      node("out", "消毒排口", 260, 980, "output"),
+      node("carbon", "碳源投加", 620, 40, "input"),
+      node("naocl", "次氯酸钠投加", 780, 40, "input"),
+      node("uf", "超滤膜池", 540, 280),
+    ],
+    edges: [
+      pipe("in1", "scr1", 120),
+      pipe("in2", "scr2", 80),
+      pipe("scr1", "primary", 120),
+      pipe("scr2", "primary", 80),
+      pipe("primary", "anoxic", 150),
+      pipe("primary", "filter", 50, "bypass"),
+      pipe("anoxic", "aerobic", 160),
+      pipe("aerobic", "clarifier", 160),
+      pipe("clarifier", "filter", 140),
+      pipe("clarifier", "uf", 20, "bypass"),
+      pipe("uf", "out", 20, "bypass"),
+      pipe("filter", "out", 190),
+      pipe("carbon", "anoxic", 10, "dosing"),
+      pipe("naocl", "out", 5, "dosing"),
+    ],
+  };
+  const sectionSpecs = [
+    ["预处理", "预处理", ["格栅", "沉砂", "调节", "提升"], "tank"],
+    ["生化", "生化池", ["厌氧", "缺氧", "好氧", "二沉"], "asm1"],
+    ["深度", "深度处理", ["混凝", "沉淀", "滤池", "消毒"], "tank"],
+    ["回用", "膜回用", ["超滤", "反渗透", "产水", "回用"], "tank"],
+  ];
+  const mn = [], me = [];
+  sectionSpecs.forEach(([prefix, detail, labels, midType], s) => {
+    labels.forEach((label, k) => {
+      const id = `s${s}_${k}`;
+      const type = k === 0 ? "input" : k === labels.length - 1 ? "output" : midType;
+      mn.push(node(id, label, s * 1100 + k * 240, 40, type, type === "tank" ? detail : kinds[type]));
+      if (k > 0) me.push(pipe(`s${s}_${k - 1}`, id, 50));
+    });
+  });
+  const multiSection = { nodes: mn, edges: me };
+  const viewport = { width: 1200, height: 800 };
+  return [
+    frame(dosing, "远端侧向投加（初始）", "碳源投加与次氯酸钠投加位于画布顶部远端，与下游目标池之间拉出长折线并产生交叉。", {
+      focus: ["carbon-anoxic", "naocl-out"],
+    }),
+    frame(dosing, "侧向投加就近收拢", "保持主干对齐的同时，孤立远端投加口局部收拢到目标池旁，消除交叉并将折点从 32 降至 7。", {
+      viewport: { width: 1080, height: 620 }, focus: ["carbon-anoxic", "naocl-out"],
+    }),
+    frame(multiSection, "四个独立工段（初始横排）", "四条无直接水力连通的独立工段沿横向一字排开，画幅极宽。"),
+    frame(multiSection, "多工段 4:3 二维架装", "packComponentLayouts 将独立工段在二维货架上组合排布，精准落入 4:3 画框且零折点、零交叉。", {
+      viewport, aspects: ["4:3"],
+    }),
+    frame(multiSection, "多工段 1:1 方形架装", "切换目标画框为 1:1，四个工段自动重排为接近方形的紧凑网格。", {
+      viewport, aspects: ["1:1"],
+    }),
+    frame(multiSection, "多工段纵向展开", "指定 direction: \"y\" 后，各工段沿纵向单列依次展开，无需额外折行。", {
+      viewport, direction: "y",
+    }),
+  ];
 }
 
 export const scenes = [
@@ -187,4 +328,8 @@ export const scenes = [
   { id: "warehouse", name: "仓储宽窄布局", build: warehouse, unit: "件/h", groups: { regional: "中心仓配送", delivery: "区域仓配送" } },
   { id: "aspect", name: "方形画框优先", build: squareFrame, unit: "m³/h", groups: { main: "主水线", inner: "混合液内回流" } },
   { id: "frames", name: "多画框备选", build: frameAlternatives, unit: "m³/h", groups: { main: "主水线" } },
+  { id: "multicycle", name: "多级嵌套回流", build: nestedRecycles, unit: "m³/h",
+    groups: { main: "主水线", inner: "内回流", outer: "外回流与排泥" } },
+  { id: "sections", name: "多工段与侧投加", build: sectionsAndDosing, unit: "m³/h",
+    groups: { main: "主水线", dosing: "侧向投加", bypass: "旁路与超滤" } },
 ];

@@ -4,8 +4,8 @@
 // routes and scores every one of them like any other arrangement.
 import { compareIds, nodeSize } from "./flow-ports.js";
 
-/** Preferred frames in order: 1:1, 4:3, 3:4, 16:9, 9:16 (width / height). */
-export const DEFAULT_ASPECTS = Object.freeze([1, 4 / 3, 3 / 4, 16 / 9, 9 / 16]);
+/** Preferred frames in order: 1:1, 4:3, 3:4, 16:9, 9:16, 21:9, 9:21 (width / height). */
+export const DEFAULT_ASPECTS = Object.freeze([1, 4 / 3, 3 / 4, 16 / 9, 9 / 16, 21 / 9, 9 / 21]);
 
 // Half the logarithmic distance between 1:1 and 4:3. The default frames then
 // cover 0.49–2.05 without gaps, and every ratio belongs to its nearest frame.
@@ -40,6 +40,8 @@ export function normalizeAspects(aspects = DEFAULT_ASPECTS) {
 export function aspectLabel(value) {
   if (typeof value === "string" && FRAME.test(value)) return value.replace(/\s+/g, "").replace(/[/x×]/, ":");
   const ratio = parseAspect(value);
+  if (Math.abs(ratio - 21 / 9) < 1e-9) return "21:9";
+  if (Math.abs(ratio - 9 / 21) < 1e-9) return "9:21";
   for (let h = 1; h <= 32; h++) {
     const w = Math.round(ratio * h);
     if (w > 0 && Math.abs(w / h - ratio) < 1e-9) return w + ":" + h;
@@ -276,9 +278,10 @@ export function stretchLayouts(graph, sizes, candidates, aspects, { maxFactor = 
       if (tier >= current.tier) break;
       const ratio = width / height, axis = ratio < frame ? "x" : "y";
       const goal = frame * Math.exp((ratio < frame ? -1 : 1) * TOLERANCE / 2);
-      const { free, move } = stretchAxis(entries, axis, 1);
+      const { free } = stretchAxis(entries, axis, 1);
       if (free <= 0) continue;
-      const factor = Math.min(maxFactor, 1 + (axis === "x" ? goal * height - width : width / goal - height) / free);
+      const cap = frame > 2 || frame < 0.5 ? Math.min(maxFactor, 2.2) : maxFactor;
+      const factor = Math.min(cap, 1 + (axis === "x" ? goal * height - width : width / goal - height) / free);
       if (factor <= 1.001 || seen.has(axis + factor.toFixed(3))) continue;
       seen.add(axis + factor.toFixed(3));
       const stretch = stretchAxis(entries, axis, factor);
@@ -287,6 +290,234 @@ export function stretchLayouts(graph, sizes, candidates, aspects, { maxFactor = 
     }
   }
   return result;
+}
+
+/**
+ * Pack disconnected hydraulic sections on a 2D shelf layout to approach the
+ * requested aspect ratios without moving edges across sections. Each section may
+ * keep its orientation, transpose across its main axis, or fold when long.
+ */
+export function packComponentLayouts(graph, sizes, aspects = DEFAULT_ASPECTS) {
+  aspects = normalizeAspects(aspects);
+  const nodes = graph.nodes.map(n => {
+    const s = sizes.nodes.get(n.id) ?? nodeSize(n);
+    return { id: n.id, ref: n, x: n.position.x, y: n.position.y, width: s.width, height: s.height };
+  });
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const water = graph.edges.filter(e => e.data?.kind !== "transfer" && e.source !== e.target && byId.has(e.source) && byId.has(e.target));
+  if (nodes.length < 2 || !water.length) return [];
+  const adj = new Map(nodes.map(n => [n.id, []]));
+  for (const e of water) {
+    adj.get(e.source).push(e.target);
+    adj.get(e.target).push(e.source);
+  }
+  const seen = new Set(), comps = [];
+  for (const start of nodes) {
+    if (seen.has(start.id)) continue;
+    const members = [start], queue = [start.id];
+    seen.add(start.id);
+    for (let i = 0; i < queue.length; i++) {
+      for (const nxt of adj.get(queue[i])) {
+        if (seen.has(nxt)) continue;
+        seen.add(nxt);
+        const box = byId.get(nxt);
+        members.push(box);
+        queue.push(nxt);
+      }
+    }
+    comps.push(members);
+  }
+  if (comps.length < 2) return [];
+
+  const COMP_GAP_X = 96, COMP_GAP_Y = 88;
+  const minCanvasX = Math.min(...nodes.map(n => n.x)), minCanvasY = Math.min(...nodes.map(n => n.y));
+  const normalizeVariant = (members, getPos, turns = new Map()) => {
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const n of members) {
+      const p = getPos(n);
+      left = Math.min(left, p.x); top = Math.min(top, p.y);
+      right = Math.max(right, p.x + n.width); bottom = Math.max(bottom, p.y + n.height);
+    }
+    return {
+      nodes: members.map(n => { const p = getPos(n); return { id: n.id, dx: p.x - left, dy: p.y - top }; }),
+      width: right - left,
+      height: bottom - top,
+      turns,
+    };
+  };
+
+  const compVariants = comps.map(members => {
+    const memberIds = new Set(members.map(n => n.id));
+    const subLinks = water.filter(e => memberIds.has(e.source) && memberIds.has(e.target));
+    const orig = normalizeVariant(members, n => ({ x: n.x, y: n.y }));
+    const variants = [orig];
+    if (members.length >= 2 && subLinks.length) {
+      let vote = 0;
+      for (const e of subLinks) {
+        const a = byId.get(e.source), b = byId.get(e.target);
+        vote += Math.sign(Math.abs(a.y - b.y) / (a.height + b.height) - Math.abs(a.x - b.x) / (a.width + b.width));
+      }
+      const axis = vote >= 0 ? "y" : "x", cross = otherAxis(axis);
+      const scale = Math.max(1, ...(cross === "y"
+        ? members.map(n => n.height ? (n.width + BRANCH) / Math.max(24, n.height) : 1)
+        : members.map(n => n.width ? (n.height + BRANCH) / Math.max(24, n.width) : 1)));
+      const transposed = normalizeVariant(members, n => {
+        const cx = n.x + n.width / 2, cy = n.y + n.height / 2;
+        return axis === "y"
+          ? { x: Math.round(cy - n.width / 2), y: Math.round(cx * scale - n.height / 2) }
+          : { x: Math.round(cy * scale - n.width / 2), y: Math.round(cx - n.height / 2) };
+      });
+      // Reject transposed variants whose cards overlap.
+      const overlaps = members.some((a, i) => members.slice(i + 1).some(b => {
+        const pa = transposed.nodes.find(x => x.id === a.id), pb = transposed.nodes.find(x => x.id === b.id);
+        return pa.dx < pb.dx + b.width + BRANCH / 2 && pb.dx < pa.dx + a.width + BRANCH / 2 &&
+          pa.dy < pb.dy + b.height + BRANCH / 2 && pb.dy < pa.dy + a.height + BRANCH / 2;
+      }));
+      if (!overlaps) variants.push(transposed);
+    }
+    if (members.length >= 4 && subLinks.length) {
+      const subGraph = { nodes: members.map(n => n.ref), edges: subLinks };
+      const subFolds = foldLayouts(subGraph, sizes, { maxBands: 3 });
+      if (subFolds.length) {
+        subFolds.sort((a, b) => {
+          const ba = boundsOf(subGraph, sizes, a.positions), bb = boundsOf(subGraph, sizes, b.positions);
+          return Math.abs(Math.log(ba.width / ba.height)) - Math.abs(Math.log(bb.width / bb.height));
+        });
+        const best = subFolds[0];
+        variants.push(normalizeVariant(members, n => best.positions.get(n.id) ?? n, best.turns));
+      }
+    }
+    return variants;
+  });
+
+  const combos = [];
+  if (compVariants.length <= 4) {
+    const total = 1 << compVariants.length;
+    for (let mask = 0; mask < total; mask++) {
+      combos.push(compVariants.map((vs, idx) => vs[(mask >> idx) & 1] ?? vs[0]));
+    }
+    if (compVariants.some(vs => vs.length > 2)) {
+      combos.push(compVariants.map(vs => vs[2] ?? vs[0]));
+    }
+  } else {
+    combos.push(compVariants.map(vs => vs[0]));
+    combos.push(compVariants.map(vs => vs[1] ?? vs[0]));
+    if (compVariants.some(vs => vs.length > 2)) combos.push(compVariants.map(vs => vs[2] ?? vs[0]));
+  }
+
+  const result = [], seenPacking = new Set();
+  for (const chosen of combos) {
+    const totalW = chosen.reduce((s, c) => s + c.width, 0);
+    const maxW = Math.max(...chosen.map(c => c.width));
+    const area = chosen.reduce((s, c) => s + (c.width + COMP_GAP_X) * (c.height + COMP_GAP_Y), 0);
+    const shelfWidths = [
+      maxW + 1,
+      ...aspects.map(a => Math.max(maxW + 1, Math.round(Math.sqrt(area * a)))),
+      Math.round(totalW * 0.55),
+      Math.round(totalW * 0.72),
+      totalW + COMP_GAP_X * chosen.length,
+    ];
+    for (const maxWidth of shelfWidths) {
+      const rows = [[]];
+      let rowW = 0;
+      for (const comp of chosen) {
+        const needed = (rows.at(-1).length ? COMP_GAP_X : 0) + comp.width;
+        if (rows.at(-1).length && rowW + needed > maxWidth) {
+          rows.push([comp]);
+          rowW = comp.width;
+        } else {
+          rows.at(-1).push(comp);
+          rowW += needed;
+        }
+      }
+      const positions = new Map(), turns = new Map();
+      let y = minCanvasY;
+      for (const row of rows) {
+        const rowH = Math.max(...row.map(c => c.height));
+        let x = minCanvasX;
+        for (const comp of row) {
+          const offsetY = Math.round((rowH - comp.height) / 2);
+          for (const item of comp.nodes) {
+            positions.set(item.id, { x: Math.round(x + item.dx), y: Math.round(y + offsetY + item.dy) });
+          }
+          for (const [edgeId, face] of comp.turns) turns.set(edgeId, face);
+          x += comp.width + COMP_GAP_X;
+        }
+        y += rowH + COMP_GAP_Y;
+      }
+      const key = JSON.stringify(nodes.map(n => { const p = positions.get(n.id); return [p.x, p.y]; }));
+      if (seenPacking.has(key)) continue;
+      seenPacking.add(key);
+      result.push({ axis: "x", bands: rows.length, nested: false, positions, turns, keep: false });
+    }
+  }
+  return result;
+}
+
+/**
+ * Arrange disconnected hydraulic sections along a single row ("x") or column ("y")
+ * using each section's current (already axis-aligned) geometry.
+ */
+export function packDirectionalLayouts(graph, sizes, targetAxis) {
+  const nodes = graph.nodes.map(n => {
+    const s = sizes.nodes.get(n.id) ?? nodeSize(n);
+    return { id: n.id, x: n.position.x, y: n.position.y, width: s.width, height: s.height };
+  });
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const water = graph.edges.filter(e => e.data?.kind !== "transfer" && e.source !== e.target && byId.has(e.source) && byId.has(e.target));
+  if (nodes.length < 2 || !water.length) return null;
+  const adj = new Map(nodes.map(n => [n.id, []]));
+  for (const e of water) {
+    adj.get(e.source).push(e.target);
+    adj.get(e.target).push(e.source);
+  }
+  const seen = new Set(), comps = [];
+  for (const start of nodes) {
+    if (seen.has(start.id)) continue;
+    const members = [start], queue = [start.id];
+    seen.add(start.id);
+    for (let i = 0; i < queue.length; i++) {
+      for (const nxt of adj.get(queue[i])) {
+        if (seen.has(nxt)) continue;
+        seen.add(nxt);
+        const box = byId.get(nxt);
+        members.push(box);
+        queue.push(nxt);
+      }
+    }
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const n of members) {
+      left = Math.min(left, n.x); top = Math.min(top, n.y);
+      right = Math.max(right, n.x + n.width); bottom = Math.max(bottom, n.y + n.height);
+    }
+    comps.push({
+      nodes: members.map(n => ({ id: n.id, dx: n.x - left, dy: n.y - top })),
+      width: right - left,
+      height: bottom - top,
+    });
+  }
+  if (comps.length < 2) return null;
+  const COMP_GAP_X = 96, COMP_GAP_Y = 88;
+  const minX = Math.min(...nodes.map(n => n.x)), minY = Math.min(...nodes.map(n => n.y));
+  const positions = new Map();
+  if (targetAxis === "x") {
+    const maxH = Math.max(...comps.map(c => c.height));
+    let x = minX;
+    for (const comp of comps) {
+      const offsetY = Math.round((maxH - comp.height) / 2);
+      for (const item of comp.nodes) positions.set(item.id, { x: Math.round(x + item.dx), y: Math.round(minY + offsetY + item.dy) });
+      x += comp.width + COMP_GAP_X;
+    }
+  } else {
+    const maxW = Math.max(...comps.map(c => c.width));
+    let y = minY;
+    for (const comp of comps) {
+      const offsetX = Math.round((maxW - comp.width) / 2);
+      for (const item of comp.nodes) positions.set(item.id, { x: Math.round(minX + offsetX + item.dx), y: Math.round(y + item.dy) });
+      y += comp.height + COMP_GAP_Y;
+    }
+  }
+  return { axis: targetAxis, bands: 1, nested: false, positions, turns: new Map(), keep: false };
 }
 
 /** Bounding box of top-left positions with card sizes. */

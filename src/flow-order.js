@@ -1,3 +1,5 @@
+import { compareIds } from "./flow-ports.js";
+
 // Work on the author's stage coordinates, before cards and labels stretch the gaps.
 // A complete sweep can move several stages of a branch together. Accept it only
 // when crossings improve, or when the same crossings need less lateral travel.
@@ -163,6 +165,7 @@ export function recycleSides(components) {
       }
       return Math.sign(sum) || direction;
     };
+    const detected = [];
     for (const link of links) {
       const { edge, source, target } = link;
       if ((target[axis] - source[axis]) * local(link) >= 0) continue;
@@ -181,7 +184,35 @@ export function recycleSides(components) {
       const bank = nodes.filter((n) => (n[axis] - source[axis]) * (n[axis] - target[axis]) <= 0);
       const left = Math.min(source[cross], target[cross]) - Math.min(...bank.map((n) => n[cross]));
       const right = Math.max(...bank.map((n) => n[cross])) - Math.max(source[cross], target[cross]);
-      sides.set(edge.id, axis === "y" ? (right <= left ? "right" : "left") : right <= left ? "bottom" : "top");
+      const preferredSide = axis === "y" ? (right <= left ? "right" : "left") : right <= left ? "bottom" : "top";
+      detected.push({
+        edge,
+        lo: Math.min(source[axis], target[axis]),
+        hi: Math.max(source[axis], target[axis]),
+        span: Math.abs(source[axis] - target[axis]),
+        flow: Number(edge.data?.flow_rate) || 0,
+        left,
+        right,
+        preferredSide,
+      });
+    }
+    if (detected.length <= 1) {
+      for (const item of detected) sides.set(item.edge.id, item.preferredSide);
+      continue;
+    }
+    // Interval-graph 2-coloring splits overlapping recycles across both faces of the train,
+    // preferring shorter internal recycles on top/left and longer outer loops on bottom/right.
+    const [sideA, sideB] = axis === "y" ? ["left", "right"] : ["top", "bottom"];
+    const overlaps = (a, b) => Math.max(a.lo, b.lo) < Math.min(a.hi, b.hi);
+    const assigned = { [sideA]: [], [sideB]: [] };
+    detected.sort((a, b) => a.span - b.span || b.flow - a.flow || compareIds(a.edge.id, b.edge.id));
+    for (const item of detected) {
+      const conflictA = assigned[sideA].filter((other) => overlaps(item, other)).length;
+      const conflictB = assigned[sideB].filter((other) => overlaps(item, other)).length;
+      const chooseA = conflictA !== conflictB ? conflictA < conflictB : item.left <= item.right;
+      const chosen = chooseA ? sideA : sideB;
+      sides.set(item.edge.id, chosen);
+      assigned[chosen].push(item);
     }
   }
   return sides;
