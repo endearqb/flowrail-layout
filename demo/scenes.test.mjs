@@ -137,3 +137,17 @@ test("多工段与侧投加场景：侧投加就近收拢且多工段支持二�
     assert.deepEqual([f.quality.crossings, f.quality.overlaps, f.quality.obstructions], [0, 0, 0]);
   }
 });
+
+test("全厂折叠视图场景：折叠与展开都零冲突，且优于不折叠的整理", () => {
+  const [raw, arranged, folded, expanded] = steps("plant");
+  const conflicts = f => [f.quality.crossings, f.quality.overlaps, f.quality.obstructions];
+  assert.ok(raw.quality.crossings > 0 && arranged.quality.crossings > 0);
+  assert.deepEqual(conflicts(folded), [0, 0, 0]);
+  assert.deepEqual(conflicts(expanded), [0, 0, 0]);
+  assert.ok(folded.nodes.length < raw.nodes.length);
+  assert.ok(folded.quality.bends < arranged.quality.bends);
+  assert.ok(folded.focus.length > 0 && folded.focus.every(id => folded.edges.some(e => e.id === id)));
+  for (const f of [folded, expanded]) for (const e of f.edges) {
+    assert.deepEqual([e.points[0], e.points.at(-1)], [{ x: e.from.x, y: e.from.y }, { x: e.to.x, y: e.to.y }]);
+  }
+});

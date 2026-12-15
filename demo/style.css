@@ -89,7 +89,7 @@ button svg, .nav svg, .scene-icon {
 #diagram { display: block; width: 100%; height: 100%; user-select: none; overflow: visible; }
 .card { --kind: var(--muted); }
 .card[data-kind="input"] { --kind: var(--warn); }
-.card[data-kind="asm1"] { --kind: var(--success); }
+.card[data-kind="asm1"], .card[data-kind="udm"] { --kind: var(--success); }
 .card[data-kind="output"] { --kind: var(--business); }
 .card-box {
   fill: color-mix(in srgb, var(--kind) 10%, var(--surface));

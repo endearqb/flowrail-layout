@@ -1,4 +1,5 @@
-import { arrangeFlowAlternatives, arrangeFlowGraph, DEFAULT_ASPECTS, drawFlowGraph, labelSize, nodeSize, routingQuality } from "../index.js";
+import { arrangeFlowAlternatives, arrangeFlowGraph, arrangeFoldedFlowGraph, DEFAULT_ASPECTS, drawFlowGraph, labelSize, nodeSize, routingQuality } from "../index.js";
+import { bsm2Adm1 } from "../support/bsm2-adm1.mjs";
 
 const emptySizes = () => ({ nodes: new Map(), labels: new Map() });
 const kinds = { input: "进水", output: "出水", asm1: "生化池", tank: "构筑物" };
@@ -319,6 +320,43 @@ function sectionsAndDosing() {
   ];
 }
 
+// BSM2 + ADM1：计算模型把二沉池拆成 10 层、把消化池拆成 8 个计算节点，
+// 浓缩和脱水只存成成对管线上的浓度系数。折叠视图先还原工艺单元再排布。
+const foldKinds = { input: "进水", output: "出水", udm: "生化池", tank: "构筑物" };
+const foldGroups = { main: "main", recycle: "recycle", side: "side", return: "return", sludge: "sludge", separator: "sludge", internal: "internal" };
+function foldDetail(n) {
+  if (n.type === "group") return n.data.kind === "column" ? "折叠列 · " + n.data.members.length + " 层" : "折叠簇 · " + n.data.members.length + " 个节点";
+  if (n.type === "separator") return n.data.detail.split(" · ")[0];
+  return foldKinds[n.type] ?? "构筑物";
+}
+function withDetails(graph) {
+  return { ...graph, nodes: graph.nodes.map(n => ({ ...n, data: { ...n.data, detail: foldDetail(n) } })) };
+}
+function withGroups(graph, roles) {
+  return { ...graph, edges: graph.edges.map(e => ({ ...e, data: { ...e.data, group: roles.get(e.id) ?? "internal" } })) };
+}
+function foldFrame(result, title, note, focus = []) {
+  const graph = withDetails(withGroups(result.graph, new Map(result.graph.edges.map(e => [e.id, foldGroups[e.role]]))));
+  const sizes = { nodes: result.sizes.nodes, labels: new Map() };
+  return buildFrame({ graph, layout: result.layout, hydraulic: result.hydraulic, quality: result.quality }, graph, title, note, { sizes, focus });
+}
+function plantFold() {
+  const { graph, bindings } = bsm2Adm1();
+  const folded = arrangeFoldedFlowGraph(graph, { bindings });
+  const expanded = arrangeFoldedFlowGraph(graph, { bindings, expanded: true });
+  const roles = new Map(expanded.graph.edges.map(e => [e.id, foldGroups[e.role]]));
+  const raw = withDetails(withGroups(graph, roles));
+  const recycles = folded.graph.edges.filter(e => e.role === "recycle").map(e => e.id);
+  return [
+    frame(raw, "计算模型原图", "二沉池拆成 10 层，消化池拆成 8 个计算节点，节点之间还有 1e-18 m³/h 的排序管线。按画布原位置绘制。"),
+    frame(raw, "按通用规则整理", "不折叠，直接分层整理全部 28 个节点。计算节点之间的排序管线也参与排布。", {
+      viewport: { width: 1600, height: 900 },
+    }),
+    foldFrame(folded, "折叠成工艺单元", "10 层沉淀折成一列，ADM1 的计算节点折成一块，成对的浓缩系数补成两台固液分离。主水线拉直，内回流和污泥回流分走上下管廊，泥线排在下方。", recycles),
+    foldFrame(expanded, "原位展开计算节点", "每个折叠组保持原位，展开成员。排序管线和传质线不参与布线，主水线与管廊次序不变。"),
+  ];
+}
+
 export const scenes = [
   { id: "returns", name: "五池双回流", build: fiveTanks, unit: "m³/h",
     groups: { main: "主水线与排泥", inner: "混合液内回流", sludge: "污泥回流" } },
@@ -332,4 +370,6 @@ export const scenes = [
     groups: { main: "主水线", inner: "内回流", outer: "外回流与排泥" } },
   { id: "sections", name: "多工段与侧投加", build: sectionsAndDosing, unit: "m³/h",
     groups: { main: "主水线", dosing: "侧向投加", bypass: "旁路与超滤" } },
+  { id: "plant", name: "全厂折叠视图", build: plantFold, unit: "m³/h",
+    groups: { main: "主水线", recycle: "内回流与污泥回流", side: "侧向投加", sludge: "泥线", return: "上清液回流", internal: "计算节点连接" } },
 ];

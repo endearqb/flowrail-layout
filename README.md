@@ -114,7 +114,7 @@ const routingOrder = [...result.hydraulic.keys()];
 - `quality`：与 `evaluateRouting` 同口径的计数。`router: "plugin"` 时改用上文的通用正交路由，便于对比。
 - `groups`、`separators`、`mainline`、`frames`（展开后各组的外框）、`overlay`、`layout`、`sizes`。
 
-只看折叠结果、不做布局时可用 `foldGraph(graph)`。BSM2 + ADM1 在折叠和展开两种视图下都没有遮挡、共线重叠和交叉。展开视图用通用路由时有 1 处交叉。没有可折叠结构的 A²O、UCT 也零交叉。随机树状图不能保证零交叉，但 [fold.test.mjs](./fold.test.mjs) 检查 60 个种子都满足坐标有限、卡片不重叠、管线正交且不穿卡片。
+[交互演示](https://endearqb.github.io/flowrail-layout/#plant)的「全厂折叠视图」依次播放原图、通用整理、折叠和展开四步。只看折叠结果、不做布局时可用 `foldGraph(graph)`。BSM2 + ADM1 在折叠和展开两种视图下都没有遮挡、共线重叠和交叉。展开视图用通用路由时有 1 处交叉。没有可折叠结构的 A²O、UCT 也零交叉。随机树状图不能保证零交叉，但 [fold.test.mjs](./fold.test.mjs) 检查 60 个种子都满足坐标有限、卡片不重叠、管线正交且不穿卡片。
 
 ## 来源与许可
 
