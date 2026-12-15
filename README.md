@@ -28,7 +28,7 @@ node example.mjs
 npm test
 ```
 
-`npm test` 也运行 [layout.property.test.mjs](./layout.property.test.mjs)：对 60 个带种子的随机工艺图整理后检查不改动输入、两次结果一致、重开画布线形不变、卡片不重叠、固定卡片不动、水力线严格正交且两端落在卡片边上，以及宽高比偏好不增加冲突。
+`npm test` 也运行 [fold.test.mjs](./fold.test.mjs) 和 [layout.property.test.mjs](./layout.property.test.mjs)。后者对 60 个带种子的随机工艺图整理后检查不改动输入、两次结果一致、重开画布线形不变、卡片不重叠、固定卡片不动、水力线严格正交且两端落在卡片边上，以及宽高比偏好不增加冲突。
 
 | 入口 | 用途 |
 | --- | --- |
@@ -41,6 +41,7 @@ npm test
 | `evaluateRouting(graph, layout, sizes)` | 用扫描线评估最终正交中心线的 `quality`（含 `obstructions`、`overlaps`、`crossings`、`width`、`height`、`bends` 与总线长 `length`）并返回管线几何 `pipes`；`routingQuality` 返回其中的 `quality`。 |
 | `rowStretch(graph, sizes, gap)` | 当节点因结果读数增高时，按顶边统一计算纵向拉伸倍率（上限 3 倍）以拉开行距并保持整体构型。 |
 | `proposedSizes(graph, bindings)` | 结合节点类型与 `udm_workspace.bindings` 估算每张卡片的布局尺寸。 |
+| `arrangeFoldedFlowGraph(graph, { bindings, sizes, expanded, router })` | 折叠计算结构后按水线、泥线甲板和管廊排布，见下文「折叠视图与管廊路由」。 |
 | `applyFlowLayout(graph, patch)` | 将补丁中的节点坐标、边端口原地应用到传入对象。`patch === undefined` 表示本次没有几何需要保存。 |
 
 `graph` 取已校验的画布图（原生项目中的 `model.editor`）。节点提供唯一字符串 `id`、`type`、左上角 `position: { x, y }` 和 `data`。边提供唯一字符串 `id`、有效的 `source` 和 `target`，可带 `sourceHandle`、`targetHandle`、`data.flow_rate` 和 `data.kind`。保留输入顺序及已有的 `ui_state.layout_hints`、`ui_state.zones`。
@@ -90,6 +91,30 @@ const routingOrder = [...result.hydraulic.keys()];
 | 传质线 | 用两节点的边框单独求路。某轴投影重合至少 24 px 时，从相向边直连。两轴均满足时连节点中心。斜置时从净空较大的方向走阶梯。相同无向节点对之间的水力带按带宽参与避让，遇到反向水力带先对调两端。 |
 
 表中长度均为缩放前的画布像素。水力路由使用边框上的规划端点。独立入口也用这组端点组装传质线。若绘图端已测得手柄的实际外伸位置，可将两端边框和实测水力带 `{ a, b, width }` 直接传给 `transferRoute(A, B, lanes)`，与插件渲染时的输入一致。[端口](./src/flow-ports.js) · [正交路由](./src/flow-routing.js) · [传质几何](./src/edge-geometry.js)
+
+## 折叠视图与管廊路由
+
+`arrangeFoldedFlowGraph(graph, { bindings, sizes, expanded, router })` 面向有一条明确水线的工艺图，例如活性污泥 + 厌氧消化的全厂模型。它先把只为计算存在的结构折成工艺单元，再按「水线、泥线甲板、上下两条管廊」排布。规则只读拓扑、流量、传质分组和浓度系数，不认节点 ID 或基准名称。BSM2 + ADM1 示例图见 [support/bsm2-adm1.mjs](./support/bsm2-adm1.mjs)。
+
+| 折叠 | 判定 |
+| --- | --- |
+| 列 | 同一传质分组串成一条链，至少 3 个节点，且相邻成员之间也有水力线（如 10 层 Takács 二沉池）。 |
+| 簇 | 传质线与微流量线（≤ 参考流量的 1e-9，参考流量取正流量的 90 分位）连通的节点并成一块（如拆成多个计算节点的 ADM1）。 |
+| 分离器 | 同一源头有一对 `concentration_transform` 管线，一条 `a > 1`、一条 `a < 1`，且源头是折叠组或出线多于两条时，在两线前补一个分离器节点（浓缩、脱水）。本身就是分离单元的池子（初沉池）不拆。 |
+
+1. **主水线。** 从进水到出水，取瓶颈流量最大的简单路径，平局取更长的路径；没有标注进出水时退回零入度节点和零出度节点。主线管段逐段按端口对齐成直线。
+2. **管廊。** 主线节点之间的非正向线（内回流、外回流）进入主线上方或下方的管廊。搜索每条线走哪一侧，并穷举同一面不超过 4 个端口时的排列。同一条管廊里的管线按两两相对次序计交叉：`i` 比 `j` 近时，`j` 落在 `i` 区间内的近侧引脚数，加上 `i` 落在 `j` 区间内的远侧引脚数。全局排序在 14 条以内用子集 DP 求精确最优（`orderNets`），超过时按区间长度排序。然后用 left-edge 法把不重叠的线压到同一轨道，轨道距卡片 36 px 起、间隔 28 px。
+3. **甲板。** 侧向投加口放在其目标端口正上方。挂在甲板上的出口放在甲板下方。其余节点按拓扑序排成主线下方的一行。进料点在主线上的平均位置比回流点靠后时，甲板整行反向（U 形）。甲板节点的 x 用保序回归（PAVA）对齐到所连主线端口，进料权重 10，没有进料时按回流对齐。不相邻的甲板连接和下挂出口走甲板下方的第三条管廊。
+4. **展开。** `expanded: true` 时每个折叠组保持原位，展开为成员：列按链序竖排；簇的入口成员在左、出口成员在右，其余成员按微流量链的次序分上下两排。微流量线和传质线只作为 `overlay` 返回，不参与布线。
+
+返回值：
+
+- `graph`：实际绘制的节点和管线，含坐标。折叠组 `type` 为 `"group"`，`data.kind` 为 `"column"` 或 `"cluster"`，`data.members` 列出原节点。分离器 `type` 为 `"separator"`。每条管线带 `sourceHandle`、`targetHandle` 和 `role`，取值为 `main`、`recycle`、`side`、`return`、`sludge`、`internal`、`separator`。
+- `hydraulic`：管线 ID → `{ from, to, points, gaps, label }`，与 `drawFlowGraph` 相同。
+- `quality`：与 `evaluateRouting` 同口径的计数。`router: "plugin"` 时改用上文的通用正交路由，便于对比。
+- `groups`、`separators`、`mainline`、`frames`（展开后各组的外框）、`overlay`、`layout`、`sizes`。
+
+只看折叠结果、不做布局时可用 `foldGraph(graph)`。BSM2 + ADM1 在折叠和展开两种视图下都没有遮挡、共线重叠和交叉。展开视图用通用路由时有 1 处交叉。没有可折叠结构的 A²O、UCT 也零交叉。随机树状图不能保证零交叉，但 [fold.test.mjs](./fold.test.mjs) 检查 60 个种子都满足坐标有限、卡片不重叠、管线正交且不穿卡片。
 
 ## 来源与许可
 

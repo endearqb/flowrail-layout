@@ -9,6 +9,10 @@ export { evaluateRouting, routeHydraulicEdges, routingQuality } from "./src/flow
 export * from "./src/edge-geometry.js";
 export { aspectLabel, aspectRank, DEFAULT_ASPECTS, normalizeAspects, packComponentLayouts, packDirectionalLayouts, parseAspect } from "./src/flow-aspect.js";
 
+import { foldLayout } from "./src/flow-fold.js";
+export { foldGraph } from "./src/flow-fold.js";
+export { orderNets } from "./src/flow-channels.js";
+
 const nodePair = edge => JSON.stringify([edge.source, edge.target].sort());
 
 function configuredFlow(edge) {
@@ -92,4 +96,57 @@ export function arrangeFlowAlternatives(graph, { viewport, bindings, sizes, flow
       matched: aspectRank(quality.width, quality.height, [aspect]).tier === 0, sameAs,
       graph: copy, patch, ...drawing, quality };
   });
+}
+
+// Role of each pipe in the folded view, for colouring and legends.
+function pipeRole(edge, macro) {
+  if (edge.role === "internal" || edge.role === "separator") return edge.role;
+  if (macro.forward.has(edge.id)) return "main";
+  if (macro.channel.some(e => e.id === edge.id)) return "recycle";
+  return null;
+}
+
+/**
+ * Folded process view. Computational detail is collapsed before layout:
+ * - a transfer group chained through three or more tanks that also exchange water becomes one column;
+ * - nodes joined only by transfer edges or micro flows (≤ 1e-9 of the reference flow) become one cluster;
+ * - a paired thickening / clarifying split (`concentration_transform` a > 1 and a < 1 on one source
+ *   that also does something else) becomes a separator node.
+ * The units are laid out as one straight water line, a sludge deck beneath it and two pipe
+ * corridors whose pipes are ordered globally (see `orderNets`). With `expanded`, each group keeps
+ * its place and shows its members; micro flows and transfers are returned as `overlay` only.
+ *
+ * Returns `graph` (the drawn nodes and pipes with positions: groups have type "group",
+ * separators type "separator"), `layout`, `sizes`, `hydraulic` (id → from, to, points, gaps, label),
+ * `quality`, `groups`, `separators`, `mainline`, `frames` (expanded group outlines) and `overlay`.
+ */
+export function arrangeFoldedFlowGraph(graph, { bindings, sizes, expanded = false, router = "channel" } = {}) {
+  const r = foldLayout(graph, { bindings, sizes, expanded, router });
+  const { fold, macro } = r;
+  const macroOf = new Map(fold.macroEdges.map(e => [e.id, e]));
+  const roleOf = edge => {
+    const own = pipeRole(edge, macro);
+    if (own) return own;
+    const m = macroOf.get(edge.id);
+    if (macro.sideInputs.includes(m.source)) return "side";
+    if (macro.deckSet.has(m.source) && macro.idx.has(m.target)) return "return";
+    return "sludge";
+  };
+  const view = {
+    nodes: r.graph.nodes.map(({ meta, ...n }) => ({ ...n, data: { ...n.data,
+      ...(meta?.kind ? { kind: meta.kind, members: [...meta.members] } : {}),
+      ...(meta?.sub ? { detail: meta.sub } : {}) } })),
+    edges: r.graph.edges.map(e => ({ id: e.id, source: e.source, target: e.target, data: e.data,
+      sourceHandle: r.layout.routes.get(e.id)?.sourceHandle, targetHandle: r.layout.routes.get(e.id)?.targetHandle, role: roleOf(e) })),
+  };
+  const frames = Array.from(r.groupsInner, ([id, inner]) => {
+    const p = r.pos.get(id), g = fold.groups.get(id);
+    return { id, kind: g.kind, label: g.label, x: p.x, y: p.y, width: inner.width, height: inner.height, members: [...g.members] };
+  });
+  return {
+    graph: view, layout: r.layout, sizes: r.sizes, hydraulic: r.routed, quality: r.quality,
+    groups: Array.from(fold.groups.values(), g => ({ id: g.id, kind: g.kind, label: g.label, members: [...g.members], volume: g.volume })),
+    separators: Array.from(fold.separators.values(), s => ({ id: s.id, underflow: s.hi, overflow: s.lo, detail: s.sub })),
+    mainline: [...macro.main], frames, overlay: r.view.overlay,
+  };
 }
